@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{Function, FunctionDecl, InstKind, Instruction, Module, PtrAttrs, Span};
 use crate::diag::{
-    BlockNode, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary, SecondaryLabel,
-    Severity,
+    BlockNode, CfgEdge, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
+    SecondaryLabel, Severity,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -293,6 +293,13 @@ fn check_function(
                 start_line: b.span.line,
                 inst_count: b.instructions.len(),
                 has_error: false,
+                is_exit: b
+                    .instructions
+                    .last()
+                    .map(|i| matches!(i.kind, InstKind::Ret { .. }))
+                    .unwrap_or(false),
+                entry_state: Vec::new(),
+                terminator: b.instructions.last().and_then(|i| i.terminator_summary()),
             })
             .collect();
         let edges = collect_cfg_edges(func);
@@ -318,8 +325,8 @@ fn check_function(
     let edges = collect_cfg_edges(func);
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
-    for (from, to) in &edges {
-        if let (Some(&fi), Some(&ti)) = (block_index.get(from), block_index.get(to)) {
+    for edge in &edges {
+        if let (Some(&fi), Some(&ti)) = (block_index.get(&edge.from), block_index.get(&edge.to)) {
             succs[fi].push(ti);
             preds[ti].push(fi);
         }
@@ -1148,11 +1155,44 @@ fn check_function(
     let blocks = func
         .blocks
         .iter()
-        .map(|b| BlockNode {
-            label: b.label.clone(),
-            start_line: b.span.line,
-            inst_count: b.instructions.len(),
-            has_error: error_blocks.contains(&b.label),
+        .enumerate()
+        .map(|(bi, b)| {
+            let entry_state = if bi > 0 {
+                in_states[bi]
+                    .as_ref()
+                    .map(|m| {
+                        m.iter()
+                            .filter(|(k, _)| {
+                                roots
+                                    .get(*k)
+                                    .map(|ri| {
+                                        matches!(
+                                            ri.kind,
+                                            RootKind::HeapAlloc | RootKind::ParamOwned
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .map(|(k, v)| format!("{k}={}", v.label()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            BlockNode {
+                label: b.label.clone(),
+                start_line: b.span.line,
+                inst_count: b.instructions.len(),
+                has_error: error_blocks.contains(&b.label),
+                is_exit: b
+                    .instructions
+                    .last()
+                    .map(|i| matches!(i.kind, InstKind::Ret { .. }))
+                    .unwrap_or(false),
+                entry_state,
+                terminator: b.instructions.last().and_then(|i| i.terminator_summary()),
+            }
         })
         .collect();
 
@@ -1663,12 +1703,24 @@ fn constant_index_path(indices: &[String]) -> Option<String> {
     }
 }
 
-fn collect_cfg_edges(func: &Function) -> Vec<(String, String)> {
+fn collect_cfg_edges(func: &Function) -> Vec<CfgEdge> {
+    let idx: HashMap<&str, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label.as_str(), i))
+        .collect();
     let mut edges = Vec::new();
-    for blk in &func.blocks {
+    for (bi, blk) in func.blocks.iter().enumerate() {
         if let Some(last) = blk.instructions.last() {
-            for target in last.successors() {
-                edges.push((blk.label.clone(), target.to_string()));
+            for (target, label) in last.labeled_successors() {
+                let is_back_edge = idx.get(target).map(|&ti| ti <= bi).unwrap_or(false);
+                edges.push(CfgEdge {
+                    from: blk.label.clone(),
+                    to: target.to_string(),
+                    label,
+                    is_back_edge,
+                });
             }
         }
     }

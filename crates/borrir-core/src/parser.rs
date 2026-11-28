@@ -855,26 +855,65 @@ fn parse_br(rhs: &str) -> InstKind {
 }
 
 fn parse_switch(rhs: &str) -> InstKind {
+    // switch <ty> <val>, label %default [ <ty> <c1>, label %t1  <ty> <c2>, label %t2 ]
     let parts = split_top_level(rhs, ',');
     let val = parts
         .first()
         .and_then(|p| extract_operand_value(p))
         .unwrap_or_default();
     let mut targets = Vec::new();
-    let mut rest = rhs;
-    while let Some(idx) = rest.find("label ") {
-        rest = &rest[idx + 6..];
-        let tok: String = rest
+    let mut cases = Vec::new();
+
+    // Extract default target before `[`
+    let before_bracket = rhs.split('[').next().unwrap_or(rhs);
+    if let Some(idx) = before_bracket.find("label ") {
+        let tok: String = before_bracket[idx + 6..]
             .trim_start()
             .chars()
-            .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ']')
+            .take_while(|c| !c.is_whitespace() && *c != ',' && *c != '[')
             .collect();
         let lbl = tok.trim_start_matches('%').to_string();
         if !lbl.is_empty() {
-            targets.push(lbl);
+            targets.push(lbl.clone());
+            cases.push(("default".to_string(), lbl));
         }
     }
-    InstKind::Switch { val, targets }
+
+    // Extract `[ <ty> <val>, label %target ... ]` cases
+    if let Some(open) = rhs.find('[')
+        && let Some(close) = rhs[open + 1..].find(']')
+    {
+        let inner = &rhs[open + 1..open + 1 + close];
+        let mut rest = inner;
+        while let Some(lbl_pos) = rest.find("label ") {
+            let prefix = rest[..lbl_pos].trim().trim_end_matches(',').trim();
+            let case_val = prefix
+                .split_whitespace()
+                .last()
+                .unwrap_or("?")
+                .trim_end_matches(',');
+            rest = &rest[lbl_pos + 6..];
+            let tok: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ']')
+                .collect();
+            let tgt = tok.trim_start_matches('%').to_string();
+            if !tgt.is_empty() {
+                targets.push(tgt.clone());
+                cases.push((format!("case {case_val}"), tgt));
+            }
+            if let Some(after) = rest.find(&tok) {
+                rest = &rest[after + tok.len()..];
+            }
+        }
+    }
+
+    InstKind::Switch {
+        val,
+        targets,
+        cases,
+    }
 }
 
 fn extract_operand_value(s: &str) -> Option<String> {

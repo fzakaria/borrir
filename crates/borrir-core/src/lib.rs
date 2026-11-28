@@ -7,8 +7,8 @@ pub mod parser;
 
 pub use checker::CheckOptions;
 pub use diag::{
-    BlockNode, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary, SecondaryLabel,
-    Severity, render_dot, render_json, render_text,
+    BlockNode, CfgEdge, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
+    SecondaryLabel, Severity, render_dot, render_json, render_text,
 };
 
 /// Parse and borrow-check a textual LLVM IR module (`.ll`).
@@ -240,6 +240,124 @@ define i1 @good_shared(ptr readonly %s) {
 entry:
   %eq = call i1 @libir_streq(ptr readonly %s, ptr readonly %s, i64 4)
   ret i1 %eq
+}
+"#;
+        assert!(codes(ir).is_empty(), "expected ok, got {:?}", codes(ir));
+    }
+
+    #[test]
+    fn catches_loop_backedge_use_after_free() {
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+declare i1 @check_flag(i64)
+
+define i64 @loop_free(i64 %n) {
+entry:
+  %buf = call noalias ptr @libir_alloc(i64 32)
+  store i64 0, ptr %buf
+  br label %loop_head
+
+loop_head:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop_latch ]
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %exit, label %loop_body
+
+loop_body:
+  %val = load i64, ptr %buf
+  %drop = call i1 @check_flag(i64 %val)
+  br i1 %drop, label %early_free, label %loop_latch
+
+early_free:
+  call void @libir_free(ptr %buf)
+  br label %loop_latch
+
+loop_latch:
+  %next = add i64 %i, 1
+  br label %loop_head
+
+exit:
+  call void @libir_free(ptr %buf)
+  ret i64 0
+}
+"#;
+        let c = codes(ir);
+        assert!(c.contains(&"E0008"), "expected E0008, got {c:?}");
+        assert!(c.contains(&"E0002"), "expected E0002, got {c:?}");
+    }
+
+    #[test]
+    fn catches_switch_partial_leak_and_move() {
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+declare void @forward_pkt(ptr "borrir.own")
+declare void @log_pkt(ptr readonly)
+
+define i64 @handle_packet(i32 %op) {
+entry:
+  %pkt = call noalias ptr @libir_alloc(i64 128)
+  switch i32 %op, label %unknown [
+    i32 0, label %inspect
+    i32 1, label %forward
+    i32 2, label %drop_pkt
+  ]
+
+inspect:
+  call void @log_pkt(ptr readonly %pkt)
+  call void @libir_free(ptr %pkt)
+  ret i64 0
+
+forward:
+  call void @forward_pkt(ptr %pkt)
+  call void @log_pkt(ptr readonly %pkt)
+  ret i64 1
+
+drop_pkt:
+  call void @libir_free(ptr %pkt)
+  ret i64 2
+
+unknown:
+  ret i64 -1
+}
+"#;
+        let c = codes(ir);
+        assert!(c.contains(&"E0001"), "expected E0001, got {c:?}");
+        assert!(c.contains(&"E0007"), "expected E0007, got {c:?}");
+    }
+
+    #[test]
+    fn allows_complex_retry_loop_with_cleanup_and_return() {
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+declare i64 @try_fill(ptr noalias)
+
+define noalias ptr @retry_alloc(i64 %max_tries) {
+entry:
+  %buf = call noalias ptr @libir_alloc(i64 64)
+  br label %attempt
+
+attempt:
+  %tries = phi i64 [ 0, %entry ], [ %next, %retry ]
+  %rc = call i64 @try_fill(ptr noalias %buf)
+  %ok = icmp eq i64 %rc, 0
+  br i1 %ok, label %success, label %check_retry
+
+check_retry:
+  %next = add i64 %tries, 1
+  %more = icmp slt i64 %next, %max_tries
+  br i1 %more, label %retry, label %abort
+
+retry:
+  br label %attempt
+
+abort:
+  call void @libir_free(ptr %buf)
+  ret ptr null
+
+success:
+  ret ptr %buf
 }
 "#;
         assert!(codes(ir).is_empty(), "expected ok, got {:?}", codes(ir));

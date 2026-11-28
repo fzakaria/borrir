@@ -149,6 +149,7 @@ pub enum InstKind {
     Switch {
         val: String,
         targets: Vec<String>,
+        cases: Vec<(String, String)>,
     },
     Unreachable,
     Other {
@@ -238,6 +239,47 @@ impl Instruction {
                 targets.iter().map(|s| s.as_str()).collect()
             }
             _ => Vec::new(),
+        }
+    }
+
+    pub fn labeled_successors(&self) -> Vec<(&str, Option<String>)> {
+        match &self.kind {
+            InstKind::Br { targets, cond } => {
+                if cond.is_some() && targets.len() == 2 {
+                    vec![
+                        (targets[0].as_str(), Some("true".to_string())),
+                        (targets[1].as_str(), Some("false".to_string())),
+                    ]
+                } else {
+                    targets.iter().map(|t| (t.as_str(), None)).collect()
+                }
+            }
+            InstKind::Switch { cases, targets, .. } => {
+                if !cases.is_empty() {
+                    cases
+                        .iter()
+                        .map(|(lbl, tgt)| (tgt.as_str(), Some(lbl.clone())))
+                        .collect()
+                } else {
+                    targets.iter().map(|t| (t.as_str(), None)).collect()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn terminator_summary(&self) -> Option<String> {
+        match &self.kind {
+            InstKind::Br { cond: Some(c), .. } => Some(format!("br {c}")),
+            InstKind::Br {
+                cond: None,
+                targets,
+            } => targets.first().map(|t| format!("br %{t}")),
+            InstKind::Switch { val, .. } => Some(format!("switch {val}")),
+            InstKind::Ret { val: Some(v), .. } => Some(format!("ret {v}")),
+            InstKind::Ret { val: None, .. } => Some("ret void".to_string()),
+            InstKind::Unreachable => Some("unreachable".to_string()),
+            _ => None,
         }
     }
 }
