@@ -16,10 +16,12 @@ fn tool_path(name: &str) -> PathBuf {
 
 fn run_tool(name: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     let bin = tool_path(name);
-    let output = Command::new(&bin)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to execute `{}`: {e} (is LLVM on PATH?)", bin.display()))?;
+    let output = Command::new(&bin).args(args).output().map_err(|e| {
+        format!(
+            "failed to execute `{}`: {e} (is LLVM on PATH?)",
+            bin.display()
+        )
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(

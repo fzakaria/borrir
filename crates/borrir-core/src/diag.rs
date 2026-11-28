@@ -106,7 +106,13 @@ impl CheckResult {
 pub fn render_text(result: &CheckResult, color: bool) -> String {
     let mut out = String::new();
     let (red, yellow, blue, bold, reset) = if color {
-        ("\x1b[1;31m", "\x1b[1;33m", "\x1b[1;34m", "\x1b[1m", "\x1b[0m")
+        (
+            "\x1b[1;31m",
+            "\x1b[1;33m",
+            "\x1b[1;34m",
+            "\x1b[1m",
+            "\x1b[0m",
+        )
     } else {
         ("", "", "", "", "")
     };
@@ -238,7 +244,9 @@ pub fn render_dot(result: &CheckResult) -> String {
     let mut out = String::new();
     out.push_str("digraph borrir {\n");
     out.push_str("  rankdir=TB;\n");
-    out.push_str("  node [shape=box, style=\"rounded,filled\", fontname=\"Helvetica\", fontsize=10];\n");
+    out.push_str(
+        "  node [shape=box, style=\"rounded,filled\", fontname=\"Helvetica\", fontsize=10];\n",
+    );
     out.push_str("  edge [arrowsize=0.7, fontname=\"Helvetica\", fontsize=9];\n");
 
     for (fi, g) in result.graphs.iter().enumerate() {
@@ -258,7 +266,7 @@ pub fn render_dot(result: &CheckResult) -> String {
             let border = if blk.has_error { "#c94f4f" } else { "#4f6bed" };
             out.push_str(&format!(
                 "    {id} [label=\"{}\", fillcolor=\"{fill}\", color=\"{border}\"];\n",
-                escape_dot(&lines.join("\\l") + "\\l")
+                escape_dot(&(lines.join("\\l") + "\\l"))
             ));
         }
 
@@ -293,7 +301,12 @@ pub fn render_json(result: &CheckResult) -> String {
     out.push('{');
     push_kv_str(&mut out, "file", &result.file, false);
     push_kv_bool(&mut out, "ok", result.is_ok(), true);
-    push_kv_usize(&mut out, "functions_checked", result.functions_checked, true);
+    push_kv_usize(
+        &mut out,
+        "functions_checked",
+        result.functions_checked,
+        true,
+    );
     push_kv_usize(
         &mut out,
         "instructions_checked",

@@ -163,7 +163,9 @@ fn cmd_build(args: &[String]) -> Result<PathBuf, String> {
                     .parse::<u8>()
                     .map_err(|_| format!("invalid --opt level `{s}` (expected 0..=3)"))?;
                 if opt_level > 3 {
-                    return Err(format!("invalid --opt level `{opt_level}` (expected 0..=3)"));
+                    return Err(format!(
+                        "invalid --opt level `{opt_level}` (expected 0..=3)"
+                    ));
                 }
             }
             "--emit-bc" => emit_bc = true,
@@ -310,8 +312,7 @@ fn cmd_build(args: &[String]) -> Result<PathBuf, String> {
 
     if emit_bc || manifest.kind == "lib" {
         let out = out_override.unwrap_or_else(|| build_dir.join(format!("{}.bc", manifest.name)));
-        fs::copy(&opt_bc, &out)
-            .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+        fs::copy(&opt_bc, &out).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
         eprintln!("borrir: built bitcode {}", out.display());
         return Ok(out);
     }
@@ -415,7 +416,11 @@ fn pkg_pack(args: &[String]) -> Result<(), String> {
     let entry_ll = dir.join(&manifest.entry);
     let src = fs::read_to_string(&entry_ll)
         .map_err(|e| format!("failed to read {}: {e}", entry_ll.display()))?;
-    let res = check_ir(&entry_ll.display().to_string(), &src, &CheckOptions::default());
+    let res = check_ir(
+        &entry_ll.display().to_string(),
+        &src,
+        &CheckOptions::default(),
+    );
     if !res.is_ok() {
         eprint!("{}", render_text(&res, std::io::stderr().is_terminal()));
         return Err("cannot pack bitcode package: borrow check failed".to_string());
@@ -427,7 +432,8 @@ fn pkg_pack(args: &[String]) -> Result<(), String> {
     let bc_path = dist.join(&bc_name);
     toolchain::llvm_as(&entry_ll, &bc_path)?;
 
-    let bytes = fs::read(&bc_path).map_err(|e| format!("failed to read {}: {e}", bc_path.display()))?;
+    let bytes =
+        fs::read(&bc_path).map_err(|e| format!("failed to read {}: {e}", bc_path.display()))?;
     let digest = sha256_hex(&bytes);
     let meta = format!(
         "{{\n  \"name\": \"{}\",\n  \"version\": \"{}\",\n  \"description\": \"{}\",\n  \"artifact\": \"{bc_name}\",\n  \"bytes\": {},\n  \"sha256\": \"{digest}\",\n  \"borrir_verified\": true\n}}\n",
@@ -436,7 +442,10 @@ fn pkg_pack(args: &[String]) -> Result<(), String> {
         manifest.description,
         bytes.len()
     );
-    let meta_path = dist.join(format!("{}-{}.borrir-pkg.json", manifest.name, manifest.version));
+    let meta_path = dist.join(format!(
+        "{}-{}.borrir-pkg.json",
+        manifest.name, manifest.version
+    ));
     fs::write(&meta_path, meta)
         .map_err(|e| format!("failed to write {}: {e}", meta_path.display()))?;
 
@@ -491,13 +500,22 @@ fn pkg_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn pkg_list(args: &[String]) -> Result<(), String> {
-    let dir = args.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let dir = args
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     let manifest = load_manifest(&dir)?;
-    println!("{} {} ({})", manifest.name, manifest.version, manifest.entry);
+    println!(
+        "{} {} ({})",
+        manifest.name, manifest.version, manifest.entry
+    );
     for (name, spec) in &manifest.dependencies {
         match spec {
             DependencySpec::Builtin => {
-                println!("  ├── {name} (builtin: {} modules)", libir::LIBIR_MODULES.len());
+                println!(
+                    "  ├── {name} (builtin: {} modules)",
+                    libir::LIBIR_MODULES.len()
+                );
                 for m in libir::LIBIR_MODULES {
                     println!("  │   └── {} ({} bytes)", m.filename, m.source.len());
                 }

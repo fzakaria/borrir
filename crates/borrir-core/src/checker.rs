@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{Function, FunctionDecl, InstKind, Instruction, Module, PtrAttrs, Span};
 use crate::diag::{
-    BlockNode, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
-    SecondaryLabel, Severity,
+    BlockNode, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary, SecondaryLabel,
+    Severity,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -109,6 +109,8 @@ impl OwnState {
             },
             (Freed { at, by }, Moved { .. })
             | (Moved { .. }, Freed { at, by })
+            | (Freed { at, by }, MaybeMoved { .. })
+            | (MaybeMoved { .. }, Freed { at, by })
             | (MaybeFreed { at, by }, _)
             | (_, MaybeFreed { at, by }) => MaybeFreed {
                 at: at.clone(),
@@ -181,7 +183,11 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
     let mut instructions_checked = 0usize;
 
     for func in &module.functions {
-        instructions_checked += func.blocks.iter().map(|b| b.instructions.len()).sum::<usize>();
+        instructions_checked += func
+            .blocks
+            .iter()
+            .map(|b| b.instructions.len())
+            .sum::<usize>();
         let (f_diags, f_graph) = check_function(func, &callees, &globals, opts);
         diagnostics.extend(f_diags);
         graphs.push(f_graph);
@@ -236,11 +242,9 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
         let ret_is_alloc = existing.ret_is_alloc
             || (decl.ret_is_ptr
                 && (decl.ret_attrs.allocs || decl.ret_attrs.owned || decl.ret_attrs.noalias));
-        let frees_param = existing.frees_param.or_else(|| {
-            decl.params
-                .iter()
-                .position(|p| p.attrs.frees)
-        });
+        let frees_param = existing
+            .frees_param
+            .or_else(|| decl.params.iter().position(|p| p.attrs.frees));
         let param_attrs = decl.params.iter().map(|p| p.attrs.clone()).collect();
         table.insert(
             decl.name.clone(),
@@ -446,21 +450,19 @@ fn check_function(
             for inst in &blk.instructions {
                 let Some(res) = &inst.result else { continue };
                 let derived = match &inst.kind {
-                    InstKind::GetElementPtr { base, indices } => {
-                        prov.get(base).map(|p| {
-                            let mut np = p.clone();
-                            if inst.meta.shared || inst.meta.readonly {
-                                np.readonly = true;
-                            }
-                            let const_path = constant_index_path(indices);
-                            np.field_path = match (&p.field_path, const_path) {
-                                (Some(a), Some(b)) => Some(format!("{a}.{b}")),
-                                (None, Some(b)) => Some(b),
-                                _ => None,
-                            };
-                            np
-                        })
-                    }
+                    InstKind::GetElementPtr { base, indices } => prov.get(base).map(|p| {
+                        let mut np = p.clone();
+                        if inst.meta.shared || inst.meta.readonly {
+                            np.readonly = true;
+                        }
+                        let const_path = constant_index_path(indices);
+                        np.field_path = match (&p.field_path, const_path) {
+                            (Some(a), Some(b)) => Some(format!("{a}.{b}")),
+                            (None, Some(b)) => Some(b),
+                            _ => None,
+                        };
+                        np
+                    }),
                     InstKind::BitCast {
                         src, dst_is_ptr, ..
                     } if *dst_is_ptr => prov.get(src).cloned(),
@@ -545,15 +547,18 @@ fn check_function(
             if let Some(res) = &inst.result
                 && matches!(
                     inst.kind,
-                    InstKind::GetElementPtr { .. } | InstKind::BitCast { dst_is_ptr: true, .. }
+                    InstKind::GetElementPtr { .. }
+                        | InstKind::BitCast {
+                            dst_is_ptr: true,
+                            ..
+                        }
                 )
                 && let Some(p) = prov.get(res)
                 && p.roots.len() == 1
             {
                 let root = p.roots.iter().next().unwrap().clone();
                 if root != *res {
-                    let is_mut =
-                        (mutated_regs.contains(res) || inst.meta.mutable) && !p.readonly;
+                    let is_mut = (mutated_regs.contains(res) || inst.meta.mutable) && !p.readonly;
                     loans_by_reg.insert(
                         res.clone(),
                         Loan {
@@ -614,12 +619,13 @@ fn check_function(
 
     // 5. Diagnostic verification pass using converged CFG entry states + NLL liveness!
     let mut seen_diags: HashSet<(String, usize, &'static str)> = HashSet::new();
+    let mut error_events: Vec<OwnershipEvent> = Vec::new();
     let mut push_diag = |diag: Diagnostic, blk_label: &str| {
         let key = (diag.function.clone(), diag.span.line, diag.code);
         if seen_diags.insert(key) {
             if diag.severity == Severity::Error {
                 error_blocks.insert(blk_label.to_string());
-                events.push(OwnershipEvent {
+                error_events.push(OwnershipEvent {
                     block: blk_label.to_string(),
                     line: diag.span.line,
                     kind: "error".to_string(),
@@ -644,7 +650,9 @@ fn check_function(
 
             let live_set = &live_after[bi][ii];
             // Expire loans whose borrower SSA register is no longer live (Non-Lexical Lifetimes!).
-            active_loans.retain(|loan| live_set.contains(&loan.borrower) || inst_uses(inst, &loan.borrower));
+            active_loans.retain(|loan| {
+                live_set.contains(&loan.borrower) || inst_uses(inst, &loan.borrower)
+            });
 
             match &inst.kind {
                 InstKind::IntToPtr { .. } => {
@@ -701,9 +709,7 @@ fn check_function(
                     );
 
                     // Check if storing a local stack `alloca` pointer into an escaping location (param or global).
-                    if *val_is_ptr
-                        && let (Some(vp), Some(dp)) = (prov.get(val), prov.get(ptr))
-                    {
+                    if *val_is_ptr && let (Some(vp), Some(dp)) = (prov.get(val), prov.get(ptr)) {
                         let stores_stack = vp.roots.iter().find(|r| {
                             roots
                                 .get(*r)
@@ -861,15 +867,11 @@ fn check_function(
                             || arg.attrs.moves
                             || arg.attrs.owned
                             || (attrs.moves && idx == 0)
-                            || param_attr
-                                .map(|p| p.moves || p.owned)
-                                .unwrap_or(false);
+                            || param_attr.map(|p| p.moves || p.owned).unwrap_or(false);
                         let is_readonly = !is_move
                             && (arg.attrs.readonly
                                 || arg.attrs.shared
-                                || param_attr
-                                    .map(|p| p.readonly || p.shared)
-                                    .unwrap_or(false)
+                                || param_attr.map(|p| p.readonly || p.shared).unwrap_or(false)
                                 || (callee.starts_with("@llvm.memcpy") && idx == 1)
                                 || (callee.starts_with("@llvm.memmove") && idx == 1)
                                 || *is_asm);
@@ -1018,9 +1020,7 @@ fn check_function(
                 }
                 InstKind::Ret { val, is_ptr } => {
                     let mut returned_roots: HashSet<String> = HashSet::new();
-                    if *is_ptr
-                        && let Some(v) = val
-                    {
+                    if *is_ptr && let Some(v) = val {
                         check_ptr_readable(
                             v,
                             &inst.span,
@@ -1074,7 +1074,12 @@ fn check_function(
                             continue;
                         }
                         if let Some(st) = state.get(rname)
-                            && matches!(st, OwnState::Live | OwnState::MaybeMoved { .. } | OwnState::MaybeFreed { .. })
+                            && matches!(
+                                st,
+                                OwnState::Live
+                                    | OwnState::MaybeMoved { .. }
+                                    | OwnState::MaybeFreed { .. }
+                            )
                         {
                             push_diag(
                                 Diagnostic {
@@ -1113,17 +1118,18 @@ fn check_function(
         }
     }
 
+    drop(push_diag);
+    events.extend(error_events);
+    events.sort_by_key(|e| e.line);
+
     // Build final summary graph.
-    let final_map = out_states
-        .iter()
-        .flatten()
-        .fold(BTreeMap::new(), |acc, m| {
-            if acc.is_empty() {
-                m.clone()
-            } else {
-                join_state_maps(&acc, m)
-            }
-        });
+    let final_map = out_states.iter().flatten().fold(BTreeMap::new(), |acc, m| {
+        if acc.is_empty() {
+            m.clone()
+        } else {
+            join_state_maps(&acc, m)
+        }
+    });
 
     let root_summaries = roots
         .values()
@@ -1274,9 +1280,7 @@ fn check_ptr_readable(
                             span: at.clone(),
                             message: format!("`{root}` freed by `{by}` here"),
                         }],
-                        help: Some(format!(
-                            "move `{by}` after the last use of `{ptr}`"
-                        )),
+                        help: Some(format!("move `{by}` after the last use of `{ptr}`")),
                     },
                     blk_label,
                 );
@@ -1498,7 +1502,9 @@ fn check_ptr_freeable(
                                 span: at.clone(),
                                 message: format!("ownership of `{root}` moved into `{by}` here"),
                             }],
-                            help: Some(format!("`{by}` now owns `{root}` and is responsible for freeing it")),
+                            help: Some(format!(
+                                "`{by}` now owns `{root}` and is responsible for freeing it"
+                            )),
                         },
                         blk_label,
                     );
@@ -1517,7 +1523,9 @@ fn check_ptr_freeable(
                             span: span.clone(),
                             secondary: vec![SecondaryLabel {
                                 span: at.clone(),
-                                message: format!("`{root}` moved into `{by}` on an incoming branch"),
+                                message: format!(
+                                    "`{root}` moved into `{by}` on an incoming branch"
+                                ),
                             }],
                             help: None,
                         },
@@ -1528,7 +1536,17 @@ fn check_ptr_freeable(
                 OwnState::Live => {}
             }
         }
-        check_loans_before_consume(root, ptr, callee, span, func, active_loans, use_spans, blk_label, push_diag);
+        check_loans_before_consume(
+            root,
+            ptr,
+            callee,
+            span,
+            func,
+            active_loans,
+            use_spans,
+            blk_label,
+            push_diag,
+        );
     }
 }
 
@@ -1548,7 +1566,17 @@ fn check_ptr_movable(
     check_ptr_readable(ptr, span, func, prov, state, blk_label, push_diag);
     let Some(p) = prov.get(ptr) else { return };
     for root in &p.roots {
-        check_loans_before_consume(root, ptr, callee, span, func, active_loans, use_spans, blk_label, push_diag);
+        check_loans_before_consume(
+            root,
+            ptr,
+            callee,
+            span,
+            func,
+            active_loans,
+            use_spans,
+            blk_label,
+            push_diag,
+        );
     }
 }
 

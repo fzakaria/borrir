@@ -7,8 +7,8 @@ pub mod parser;
 
 pub use checker::CheckOptions;
 pub use diag::{
-    BlockNode, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
-    SecondaryLabel, Severity, render_dot, render_json, render_text,
+    BlockNode, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary, SecondaryLabel,
+    Severity, render_dot, render_json, render_text,
 };
 
 /// Parse and borrow-check a textual LLVM IR module (`.ll`).
@@ -199,7 +199,11 @@ entry:
   ret ptr %p
 }
 "#;
-        assert!(codes(ok_ret).is_empty(), "expected ok, got {:?}", codes(ok_ret));
+        assert!(
+            codes(ok_ret).is_empty(),
+            "expected ok, got {:?}",
+            codes(ok_ret)
+        );
     }
 
     #[test]

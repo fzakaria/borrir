@@ -33,11 +33,7 @@ pub extern "C" fn borrir_dealloc(ptr: *mut u8, len: usize) {
 /// `u64` containing `(result_ptr << 32) | result_len` pointing to a UTF-8 JSON buffer.
 /// Caller frees the result buffer with `borrir_dealloc(result_ptr, result_len)`.
 #[unsafe(no_mangle)]
-pub extern "C" fn borrir_check_json(
-    src_ptr: *const u8,
-    src_len: usize,
-    strict: u32,
-) -> u64 {
+pub extern "C" fn borrir_check_json(src_ptr: *const u8, src_len: usize, strict: u32) -> u64 {
     let input = if src_ptr.is_null() || src_len == 0 {
         ""
     } else {

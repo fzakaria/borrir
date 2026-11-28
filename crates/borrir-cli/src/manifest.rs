@@ -34,8 +34,8 @@ pub struct LockEntry {
 
 pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     let path = dir.join("borrir.toml");
-    let content = fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let content =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     parse_manifest(&content)
 }
 

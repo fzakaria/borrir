@@ -845,10 +845,7 @@ fn parse_br(rhs: &str) -> InstKind {
     for part in parts {
         let p = part.trim();
         if let Some(lbl_idx) = p.find("label ") {
-            let lbl = p[lbl_idx + 6..]
-                .trim()
-                .trim_start_matches('%')
-                .to_string();
+            let lbl = p[lbl_idx + 6..].trim().trim_start_matches('%').to_string();
             targets.push(lbl);
         } else if p.contains("i1 ") {
             cond = extract_operand_value(p);

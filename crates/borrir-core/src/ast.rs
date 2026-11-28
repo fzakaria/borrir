@@ -169,63 +169,63 @@ pub struct Instruction {
 impl Instruction {
     /// All SSA register names (`%...`) read by this instruction.
     pub fn used_values(&self) -> Vec<&str> {
-        let mut out = Vec::new();
-        let mut push_reg = |s: &str| {
+        let mut out: Vec<&str> = Vec::new();
+        fn push_reg<'a>(out: &mut Vec<&'a str>, s: &'a str) {
             if s.starts_with('%') {
                 out.push(s);
             }
-        };
+        }
         match &self.kind {
             InstKind::Alloca { .. } | InstKind::Unreachable => {}
-            InstKind::Load { ptr, .. } => push_reg(ptr),
+            InstKind::Load { ptr, .. } => push_reg(&mut out, ptr),
             InstKind::Store { val, ptr, .. } => {
-                push_reg(val);
-                push_reg(ptr);
+                push_reg(&mut out, val);
+                push_reg(&mut out, ptr);
             }
             InstKind::GetElementPtr { base, indices } => {
-                push_reg(base);
+                push_reg(&mut out, base);
                 for idx in indices {
-                    push_reg(idx);
+                    push_reg(&mut out, idx);
                 }
             }
             InstKind::BitCast { src, .. }
             | InstKind::IntToPtr { src }
-            | InstKind::PtrToInt { src } => push_reg(src),
+            | InstKind::PtrToInt { src } => push_reg(&mut out, src),
             InstKind::Select {
                 cond,
                 true_val,
                 false_val,
                 ..
             } => {
-                push_reg(cond);
-                push_reg(true_val);
-                push_reg(false_val);
+                push_reg(&mut out, cond);
+                push_reg(&mut out, true_val);
+                push_reg(&mut out, false_val);
             }
             InstKind::Phi { incoming, .. } => {
                 for (val, _) in incoming {
-                    push_reg(val);
+                    push_reg(&mut out, val);
                 }
             }
             InstKind::Call { callee, args, .. } => {
-                push_reg(callee);
+                push_reg(&mut out, callee);
                 for arg in args {
-                    push_reg(&arg.value);
+                    push_reg(&mut out, &arg.value);
                 }
             }
             InstKind::Ret { val, .. } => {
                 if let Some(v) = val {
-                    push_reg(v);
+                    push_reg(&mut out, v);
                 }
             }
             InstKind::Br { cond, .. } => {
                 if let Some(c) = cond {
-                    push_reg(c);
+                    push_reg(&mut out, c);
                 }
             }
-            InstKind::Switch { val, .. } => push_reg(val),
+            InstKind::Switch { val, .. } => push_reg(&mut out, val),
             InstKind::Other { operands, .. } => {
                 for op in operands {
-                    push_reg(op);
+                    push_reg(&mut out, op);
                 }
             }
         }

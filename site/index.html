@@ -44,7 +44,7 @@
     </nav>
 
     <section class="lane" data-lane="playground">
-      <p class="examples muted" id="presets">Try: </p>
+      <p class="examples muted" id="presets">Try:</p>
 
       <div class="toolbar">
         <span id="status" class="status-pill muted">loading wasm…</span>
@@ -53,7 +53,9 @@
             <input id="strict-toggle" type="checkbox" />
             <span>strict (<code>W0001</code> as error)</span>
           </label>
-          <button id="copy-link" type="button" title="Copy permalink with current IR">Share URL</button>
+          <button id="copy-link" type="button" title="Copy permalink with current IR">
+            Share URL
+          </button>
         </div>
       </div>
 
@@ -107,8 +109,8 @@
       <p class="intro">
         Without C or Rust there is no <code>glibc</code>. <code>libir</code> is a minimal standard
         library written directly in borrow-checked LLVM IR using raw Linux x86_64
-        <code>syscall</code> inline assembly. Packages compile to verified <code>.bc</code>
-        bitcode artifacts pinned by SHA-256 in <code>borrir.lock</code> and linked with
+        <code>syscall</code> inline assembly. Packages compile to verified <code>.bc</code> bitcode
+        artifacts pinned by SHA-256 in <code>borrir.lock</code> and linked with
         <code>llvm-link</code>.
       </p>
 
@@ -189,47 +191,74 @@
             <tr>
               <td><code>E0001</code></td>
               <td>Use after move</td>
-              <td>Reading, writing, or freeing a pointer after ownership transferred via <code>"borrir.own"</code> or <code>!borrir.move</code>.</td>
+              <td>
+                Reading, writing, or freeing a pointer after ownership transferred via
+                <code>"borrir.own"</code> or <code>!borrir.move</code>.
+              </td>
             </tr>
             <tr>
               <td><code>E0002</code></td>
               <td>Use after free / double free</td>
-              <td>Accessing or re-freeing a pointer after <code>@libir_free</code>, <code>@free</code>, or <code>@sys_munmap</code>.</td>
+              <td>
+                Accessing or re-freeing a pointer after <code>@libir_free</code>,
+                <code>@free</code>, or <code>@sys_munmap</code>.
+              </td>
             </tr>
             <tr>
               <td><code>E0003</code></td>
               <td>Mutable aliasing</td>
-              <td>Passing two pointers sharing a root to a call when either is mutable, or overlapping active loans on the same root.</td>
+              <td>
+                Passing two pointers sharing a root to a call when either is mutable, or overlapping
+                active loans on the same root.
+              </td>
             </tr>
             <tr>
               <td><code>E0004</code></td>
               <td>Immutable write</td>
-              <td>Writing through a <code>readonly</code> parameter, <code>!borrir.ref</code> borrow, or <code>constant</code> global.</td>
+              <td>
+                Writing through a <code>readonly</code> parameter, <code>!borrir.ref</code> borrow,
+                or <code>constant</code> global.
+              </td>
             </tr>
             <tr>
               <td><code>E0005</code></td>
               <td>Dangling stack escape</td>
-              <td>Returning a local <code>alloca</code> pointer or storing it into an out-parameter, heap block, or global.</td>
+              <td>
+                Returning a local <code>alloca</code> pointer or storing it into an out-parameter,
+                heap block, or global.
+              </td>
             </tr>
             <tr>
               <td><code>E0006</code></td>
               <td>Mutate while borrowed</td>
-              <td>Mutating, moving, or freeing an owner while a derived borrow is still live under CFG liveness (NLL).</td>
+              <td>
+                Mutating, moving, or freeing an owner while a derived borrow is still live under CFG
+                liveness (NLL).
+              </td>
             </tr>
             <tr>
               <td><code>E0007</code></td>
               <td>Owned allocation leak</td>
-              <td>Returning from a function while a heap allocation from <code>@libir_alloc</code> / <code>noalias</code> allocator is unconsumed.</td>
+              <td>
+                Returning from a function while a heap allocation from <code>@libir_alloc</code> /
+                <code>noalias</code> allocator is unconsumed.
+              </td>
             </tr>
             <tr>
               <td><code>E0008</code></td>
               <td>CFG merge conflict</td>
-              <td>Using a pointer after a merge block when it was moved or freed on only one incoming branch.</td>
+              <td>
+                Using a pointer after a merge block when it was moved or freed on only one incoming
+                branch.
+              </td>
             </tr>
             <tr>
               <td><code>W0001</code></td>
               <td>Provenance lost</td>
-              <td>Synthesizing a pointer from an integer via <code>inttoptr</code> without <code>!borrir.unsafe</code>.</td>
+              <td>
+                Synthesizing a pointer from an integer via <code>inttoptr</code> without
+                <code>!borrir.unsafe</code>.
+              </td>
             </tr>
           </tbody>
         </table>
@@ -256,7 +285,9 @@
             <tr>
               <td>Semantic invariants</td>
               <td>Newtypes (<code>String</code> is UTF-8, <code>NonZeroU64</code>)</td>
-              <td>Gone — everything is bytes (<code>[N x i8]</code>) and opaque <code>ptr</code></td>
+              <td>
+                Gone — everything is bytes (<code>[N x i8]</code>) and opaque <code>ptr</code>
+              </td>
             </tr>
             <tr>
               <td>Generics &amp; traits</td>
@@ -282,7 +313,9 @@
         </table>
 
         <h2>CLI Quickstart</h2>
-        <pre class="code-view"><code>$ nix run github:fzakaria/borrir -- check examples/bugs/use-after-move.ll
+        <pre
+          class="code-view"
+        ><code>$ nix run github:fzakaria/borrir -- check examples/bugs/use-after-move.ll
 $ nix run github:fzakaria/borrir -- run examples/hash-demo
 $ nix run github:fzakaria/borrir -- pkg pack packages/ir-hash
 $ nix run github:fzakaria/borrir -- pkg verify packages/ir-hash/dist/ir-hash-0.1.0.bc</code></pre>
