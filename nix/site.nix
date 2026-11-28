@@ -9,6 +9,7 @@
 pkgs.runCommand "borrir-site" { } ''
   mkdir -p $out
   cp -r ${../site}/. $out/
+  cp ${../docs/img/mark.svg} $out/mark.svg
   chmod -R u+w $out
   rm -rf $out/pkg $out/vendor
   cp -r ${wasm}/pkg $out/pkg

@@ -78,6 +78,15 @@ h1 a {
   color: inherit;
   text-decoration: none;
 }
+h1 a.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+h1 .mark {
+  display: block;
+  border-radius: 5px;
+}
 h2 {
   font-size: 1.1rem;
   margin: 1.1rem 0 0.4rem;
