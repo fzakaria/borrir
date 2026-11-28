@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>borrIR — borrow checker for LLVM IR</title>
+    <meta
+      name="description"
+      content="Affine ownership, Non-Lexical Lifetimes, zero-libc standard library, and bitcode package manager for raw LLVM IR. Runs in your browser via WebAssembly."
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%2316181d'/><circle cx='28' cy='30' r='9' fill='none' stroke='%238fa3ff' stroke-width='5'/><circle cx='72' cy='30' r='9' fill='none' stroke='%238fa3ff' stroke-width='5'/><circle cx='50' cy='72' r='9' fill='%238fa3ff'/><line x1='36' y1='30' x2='63' y2='30' stroke='%23e6e6e6' stroke-width='4.5'/><line x1='32' y1='38' x2='46' y2='63' stroke='%238fa3ff' stroke-width='4.5'/><line x1='68' y1='38' x2='54' y2='63' stroke='%23e07070' stroke-width='4.5' stroke-dasharray='6 5'/></svg>"
+    />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="site">
+      <h1><a href=".">borrIR</a></h1>
+      <nav class="site">
+        <a href="#playground" data-jump="playground">Playground</a>
+        <a href="#libir" data-jump="libir">libir &amp; Packages</a>
+        <a href="#rules" data-jump="rules">Rules</a>
+        <a href="https://fzakaria.com/">Blog</a>
+        <a href="https://github.com/fzakaria/borrir">GitHub</a>
+      </nav>
+    </header>
+
+    <p class="intro">
+      <strong class="lede">A borrow checker for raw LLVM IR.</strong> High-level syntax is for
+      humans; if the LLM is writing the code anyway, drop straight to SSA bitcode, enforce affine
+      ownership and Non-Lexical Lifetimes before codegen, link against a zero-libc syscall stdlib
+      (<code>libir</code>), and emit a 1&nbsp;KB static ELF binary.
+      <span class="claim">Nothing runs on a server</span> — the checker below is
+      <code>borrir-core</code> compiled to WebAssembly.
+    </p>
+
+    <nav id="lanes">
+      <a class="active" href="#playground" data-lane="playground">Playground</a>
+      <a href="#libir" data-lane="libir">libir &amp; Bitcode Packages</a>
+      <a href="#rules" data-lane="rules">Rules &amp; IR vs. Rust</a>
+    </nav>
+
+    <section class="lane" data-lane="playground">
+      <p class="examples muted" id="presets">Try: </p>
+
+      <div class="toolbar">
+        <span id="status" class="status-pill muted">loading wasm…</span>
+        <div class="toolbar-right">
+          <label class="toggle">
+            <input id="strict-toggle" type="checkbox" />
+            <span>strict (<code>W0001</code> as error)</span>
+          </label>
+          <button id="copy-link" type="button" title="Copy permalink with current IR">Share URL</button>
+        </div>
+      </div>
+
+      <div class="workspace">
+        <div class="pane editor-pane">
+          <div class="pane-head">
+            <span class="pane-title">LLVM IR (<code>playground.ll</code>)</span>
+            <span id="preset-caption" class="muted"></span>
+          </div>
+          <div class="editor-wrap">
+            <div id="gutter" class="gutter" aria-hidden="true"></div>
+            <textarea
+              id="ir-input"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              autocorrect="off"
+              aria-label="LLVM IR source code"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="pane output-pane">
+          <div class="pane-head">
+            <span class="pane-title">Diagnostics &amp; Ownership Graph</span>
+            <div class="subtabs" id="out-tabs">
+              <a class="active" href="#" data-out="both">Split</a>
+              <a href="#" data-out="diag">Diagnostics</a>
+              <a href="#" data-out="graph">CFG Graph</a>
+              <a href="#" data-out="dot">DOT</a>
+            </div>
+          </div>
+
+          <div id="diag-panel" class="diag-panel">
+            <pre id="diag-output" class="diag-pre"></pre>
+          </div>
+
+          <div id="graph-panel" class="graph-panel">
+            <div id="roots-bar" class="roots-bar"></div>
+            <div id="graph-svg" class="graph-svg"></div>
+          </div>
+
+          <div id="dot-panel" class="dot-panel" hidden>
+            <pre id="dot-output" class="diag-pre"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="lane" data-lane="libir" hidden>
+      <p class="intro">
+        Without C or Rust there is no <code>glibc</code>. <code>libir</code> is a minimal standard
+        library written directly in borrow-checked LLVM IR using raw Linux x86_64
+        <code>syscall</code> inline assembly. Packages compile to verified <code>.bc</code>
+        bitcode artifacts pinned by SHA-256 in <code>borrir.lock</code> and linked with
+        <code>llvm-link</code>.
+      </p>
+
+      <div class="libir-grid">
+        <div class="libir-list" id="libir-list"></div>
+        <div class="libir-detail">
+          <div class="pane-head">
+            <span id="libir-title" class="pane-title">libir/sys.ll</span>
+            <button id="libir-open" type="button">Open in Playground →</button>
+          </div>
+          <pre id="libir-code" class="code-view"></pre>
+        </div>
+      </div>
+
+      <h3>Linux x86_64 syscalls wrapped in <code>libir/sys.ll</code></h3>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th><code>%rax</code></th>
+            <th>Signature</th>
+            <th>Ownership contract</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>@sys_read</code></td>
+            <td><code>0</code></td>
+            <td><code>(i64 %fd, ptr noalias %buf, i64 %len) -&gt; i64</code></td>
+            <td>Exclusive mutable borrow of destination buffer</td>
+          </tr>
+          <tr>
+            <td><code>@sys_write</code></td>
+            <td><code>1</code></td>
+            <td><code>(i64 %fd, ptr readonly %buf, i64 %len) -&gt; i64</code></td>
+            <td>Shared immutable borrow of source buffer</td>
+          </tr>
+          <tr>
+            <td><code>@sys_mmap</code></td>
+            <td><code>9</code></td>
+            <td><code>(i64 %len) -&gt; noalias ptr</code></td>
+            <td>Produces owned heap root (must be freed or returned)</td>
+          </tr>
+          <tr>
+            <td><code>@sys_munmap</code></td>
+            <td><code>11</code></td>
+            <td><code>(ptr %addr, i64 %len) -&gt; i64</code></td>
+            <td>Consumes owned pointer (subsequent access is <code>E0002</code>)</td>
+          </tr>
+          <tr>
+            <td><code>@sys_getpid</code></td>
+            <td><code>39</code></td>
+            <td><code>() -&gt; i64</code></td>
+            <td>Pure kernel query</td>
+          </tr>
+          <tr>
+            <td><code>@sys_exit</code></td>
+            <td><code>60</code></td>
+            <td><code>(i64 %code) -&gt; noreturn</code></td>
+            <td>Terminates process directly from <code>@_start</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lane" data-lane="rules" hidden>
+      <div class="rules-prose">
+        <h2>Diagnostic Codes</h2>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Code</th>
+              <th>Rule</th>
+              <th>What it catches</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>E0001</code></td>
+              <td>Use after move</td>
+              <td>Reading, writing, or freeing a pointer after ownership transferred via <code>"borrir.own"</code> or <code>!borrir.move</code>.</td>
+            </tr>
+            <tr>
+              <td><code>E0002</code></td>
+              <td>Use after free / double free</td>
+              <td>Accessing or re-freeing a pointer after <code>@libir_free</code>, <code>@free</code>, or <code>@sys_munmap</code>.</td>
+            </tr>
+            <tr>
+              <td><code>E0003</code></td>
+              <td>Mutable aliasing</td>
+              <td>Passing two pointers sharing a root to a call when either is mutable, or overlapping active loans on the same root.</td>
+            </tr>
+            <tr>
+              <td><code>E0004</code></td>
+              <td>Immutable write</td>
+              <td>Writing through a <code>readonly</code> parameter, <code>!borrir.ref</code> borrow, or <code>constant</code> global.</td>
+            </tr>
+            <tr>
+              <td><code>E0005</code></td>
+              <td>Dangling stack escape</td>
+              <td>Returning a local <code>alloca</code> pointer or storing it into an out-parameter, heap block, or global.</td>
+            </tr>
+            <tr>
+              <td><code>E0006</code></td>
+              <td>Mutate while borrowed</td>
+              <td>Mutating, moving, or freeing an owner while a derived borrow is still live under CFG liveness (NLL).</td>
+            </tr>
+            <tr>
+              <td><code>E0007</code></td>
+              <td>Owned allocation leak</td>
+              <td>Returning from a function while a heap allocation from <code>@libir_alloc</code> / <code>noalias</code> allocator is unconsumed.</td>
+            </tr>
+            <tr>
+              <td><code>E0008</code></td>
+              <td>CFG merge conflict</td>
+              <td>Using a pointer after a merge block when it was moved or freed on only one incoming branch.</td>
+            </tr>
+            <tr>
+              <td><code>W0001</code></td>
+              <td>Provenance lost</td>
+              <td>Synthesizing a pointer from an integer via <code>inttoptr</code> without <code>!borrir.unsafe</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Does LLVM IR + borrIR = Rust?</h2>
+        <p>
+          No — and that is half the point. A borrow checker on bitcode buys memory and aliasing
+          safety, but Rust's frontend is doing far more than checking lifetimes:
+        </p>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Property</th>
+              <th>Rust + Cargo</th>
+              <th>LLVM IR + borrIR</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Memory &amp; aliasing safety</td>
+              <td>MIR borrow checker (NLL / Polonius)</td>
+              <td>CFG dataflow + SSA liveness (<code>E0001</code>–<code>E0008</code>)</td>
+            </tr>
+            <tr>
+              <td>Semantic invariants</td>
+              <td>Newtypes (<code>String</code> is UTF-8, <code>NonZeroU64</code>)</td>
+              <td>Gone — everything is bytes (<code>[N x i8]</code>) and opaque <code>ptr</code></td>
+            </tr>
+            <tr>
+              <td>Generics &amp; traits</td>
+              <td>Checked before monomorphization</td>
+              <td>None — the LLM is now a stochastic monomorphizer</td>
+            </tr>
+            <tr>
+              <td>Error handling</td>
+              <td><code>Result&lt;T, E&gt;</code>, exhaustiveness, <code>?</code></td>
+              <td>Manual tagged structs and hoping you checked the tag</td>
+            </tr>
+            <tr>
+              <td>Hello-world static ELF</td>
+              <td>~400 KB – 4 MB (musl / glibc)</td>
+              <td>~1 KB (zero libc, raw <code>syscall</code>)</td>
+            </tr>
+            <tr>
+              <td>Human readability</td>
+              <td>Readable</td>
+              <td>Good luck reading line 4,218 of AI-emitted <code>.ll</code></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>CLI Quickstart</h2>
+        <pre class="code-view"><code>$ nix run github:fzakaria/borrir -- check examples/bugs/use-after-move.ll
+$ nix run github:fzakaria/borrir -- run examples/hash-demo
+$ nix run github:fzakaria/borrir -- pkg pack packages/ir-hash
+$ nix run github:fzakaria/borrir -- pkg verify packages/ir-hash/dist/ir-hash-0.1.0.bc</code></pre>
+      </div>
+    </section>
+
+    <footer class="site-footer muted">
+      <span>borrIR · pure Rust core compiled to WebAssembly · MIT License</span>
+      <span><a href="https://github.com/fzakaria/borrir">source</a></span>
+    </footer>
+
+    <script type="module" src="js/app.js"></script>
+  </body>
+</html>

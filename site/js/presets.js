@@ -1,0 +1,350 @@
+// Built-in playground presets and `libir` standard library modules.
+
+export const PRESETS = [
+  {
+    id: "use-after-move",
+    label: "use-after-move",
+    kind: "bug",
+    caption: "E0001: reading a heap buffer after moving ownership into @consume",
+    code: `; E0001: ownership moves into @consume, then @bad_move reads %buf anyway.
+declare noalias ptr @libir_alloc(i64)
+declare void @consume(ptr "borrir.own")
+
+define i64 @bad_move() {
+entry:
+  %buf = call noalias ptr @libir_alloc(i64 64)
+  store i64 42, ptr %buf
+  call void @consume(ptr %buf)
+  %x = load i64, ptr %buf
+  ret i64 %x
+}
+`,
+  },
+  {
+    id: "double-free",
+    label: "double-free",
+    kind: "bug",
+    caption: "E0002: use-after-free + double-free on a heap allocation",
+    code: `; E0002: dereferencing and double-freeing a heap allocation.
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+
+define i64 @bad_uaf() {
+entry:
+  %buf = call noalias ptr @libir_alloc(i64 16)
+  store i64 99, ptr %buf
+  call void @libir_free(ptr %buf)
+  %x = load i64, ptr %buf
+  call void @libir_free(ptr %buf)
+  ret i64 %x
+}
+`,
+  },
+  {
+    id: "mutable-alias",
+    label: "mutable-alias",
+    kind: "bug",
+    caption: "E0003: passing two aliasing mutable pointers to a noalias function",
+    code: `; E0003: %a and %b both derive from %x and are passed as mutable noalias args.
+declare void @swap(ptr noalias, ptr noalias)
+
+define void @bad_alias() {
+entry:
+  %x = alloca i64
+  store i64 7, ptr %x
+  %a = getelementptr i64, ptr %x, i64 0
+  %b = getelementptr i64, ptr %x, i64 0
+  call void @swap(ptr noalias %a, ptr noalias %b)
+  ret void
+}
+`,
+  },
+  {
+    id: "dangling-stack",
+    label: "dangling-stack",
+    kind: "bug",
+    caption: "E0005: returning a pointer to a local stack alloca",
+    code: `; E0005: %local lives on this function's stack frame and cannot escape via ret.
+define ptr @dangling_stack() {
+entry:
+  %local = alloca i64
+  store i64 1337, ptr %local
+  ret ptr %local
+}
+`,
+  },
+  {
+    id: "mutate-borrowed",
+    label: "mutate-borrowed",
+    kind: "bug",
+    caption: "E0006: mutating %x while derived borrow %r is still live (NLL)",
+    code: `; E0006: %r borrows %x and is still live at line 9, so line 8 cannot mutate %x.
+; Tip: swap lines 8 and 9 and Non-Lexical Lifetimes will accept it!
+define i64 @mutate_while_borrowed() {
+entry:
+  %x = alloca i64
+  store i64 10, ptr %x
+  %r = getelementptr i64, ptr %x, i64 0
+  store i64 20, ptr %x
+  %v = load i64, ptr %r
+  ret i64 %v
+}
+`,
+  },
+  {
+    id: "branch-free",
+    label: "branch-free",
+    kind: "bug",
+    caption: "E0008 + E0007: freeing on one CFG branch causes merge conflict and leak",
+    code: `; E0008 + E0007: CFG dataflow merges Live + Freed into MaybeFreed at %merge.
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+
+define i64 @branch_free(i1 %cond) {
+entry:
+  %p = call noalias ptr @libir_alloc(i64 8)
+  store i64 42, ptr %p
+  br i1 %cond, label %drop_it, label %merge
+
+drop_it:
+  call void @libir_free(ptr %p)
+  br label %merge
+
+merge:
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+`,
+  },
+  {
+    id: "heap-leak",
+    label: "heap-leak",
+    kind: "bug",
+    caption: "E0007: owned heap allocation never freed or returned",
+    code: `; E0007: owned heap memory from @libir_alloc must be freed or returned.
+declare noalias ptr @libir_alloc(i64)
+
+define i64 @heap_leak() {
+entry:
+  %p = call noalias ptr @libir_alloc(i64 32)
+  store i64 12, ptr %p
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+`,
+  },
+  {
+    id: "readonly-write",
+    label: "readonly-write",
+    kind: "bug",
+    caption: "E0004: storing through an immutable readonly parameter",
+    code: `; E0004: %p is a shared immutable borrow (readonly) and cannot be written to.
+define void @write_readonly(ptr readonly %p) {
+entry:
+  store i64 99, ptr %p
+  ret void
+}
+`,
+  },
+  {
+    id: "safe-nll",
+    label: "safe-nll",
+    kind: "ok",
+    caption: "OK: Non-Lexical Lifetimes expire %r after its last use before %x is mutated",
+    code: `; Safe under Non-Lexical Lifetimes: %r's last use is line 7, so %x is free to mutate on line 8.
+define i64 @good_nll() {
+entry:
+  %x = alloca i64
+  store i64 10, ptr %x
+  %r = getelementptr i64, ptr %x, i64 0
+  %v = load i64, ptr %r
+  store i64 20, ptr %x
+  ret i64 %v
+}
+`,
+  },
+  {
+    id: "split-fields",
+    label: "split-fields",
+    kind: "ok",
+    caption: "OK: disjoint struct field borrows do not alias",
+    code: `; Safe: %a and %b borrow disjoint constant struct fields (0,0 vs 0,1).
+declare void @swap(ptr noalias, ptr noalias)
+
+define void @good_split_fields() {
+entry:
+  %pair = alloca { i64, i64 }
+  %a = getelementptr { i64, i64 }, ptr %pair, i32 0, i32 0
+  %b = getelementptr { i64, i64 }, ptr %pair, i32 0, i32 1
+  call void @swap(ptr noalias %a, ptr noalias %b)
+  ret void
+}
+`,
+  },
+  {
+    id: "libir-hello",
+    label: "libir-hello",
+    kind: "ok",
+    caption: "OK: complete zero-libc program linking libir + ir-hash (1,016-byte ELF)",
+    code: `; Pure LLVM IR binary — compiles to a 1,016-byte static ELF with zero libc.
+target triple = "x86_64-unknown-linux-gnu"
+
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+declare i64 @libir_write(ptr readonly, i64)
+declare void @libir_println(ptr readonly, i64)
+declare i64 @ir_hash_fnv1a(ptr readonly, i64)
+declare void @ir_hash_hex(i64, ptr noalias)
+
+@input = private unnamed_addr constant [16 x i8] c"vibe-coded-in-ir", align 1
+@prefix = private unnamed_addr constant [28 x i8] c"fnv1a(\\22vibe-coded-in-ir\\22) = ", align 1
+
+define i64 @main() {
+entry:
+  %hex_buf = call noalias ptr @libir_alloc(i64 16)
+  %digest = call i64 @ir_hash_fnv1a(ptr readonly @input, i64 16)
+  call void @ir_hash_hex(i64 %digest, ptr noalias %hex_buf)
+  %w = call i64 @libir_write(ptr readonly @prefix, i64 28)
+  call void @libir_println(ptr readonly %hex_buf, i64 16)
+  call void @libir_free(ptr %hex_buf)
+  ret i64 0
+}
+`,
+  },
+];
+
+export const LIBIR_CATALOG = [
+  {
+    id: "libir/sys.ll",
+    desc: "Raw Linux x86_64 syscalls + @_start entry",
+    code: `; libir/sys.ll — raw Linux x86_64 syscalls and _start entry point (zero libc).
+target triple = "x86_64-unknown-linux-gnu"
+
+declare i64 @main()
+
+define void @_start() noreturn {
+entry:
+  %rc = call i64 @main()
+  call void @sys_exit(i64 %rc)
+  unreachable
+}
+
+define i64 @sys_write(i64 %fd, ptr readonly %buf, i64 %len) {
+entry:
+  %ret = call i64 asm sideeffect "syscall",
+    "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(
+      i64 1, i64 %fd, ptr %buf, i64 %len
+    )
+  ret i64 %ret
+}
+
+define noalias ptr @sys_mmap(i64 %len) {
+entry:
+  %raw = call i64 asm sideeffect "syscall",
+    "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"(
+      i64 9, i64 0, i64 %len, i64 3, i64 34, i64 -1, i64 0
+    )
+  %ptr = inttoptr i64 %raw to ptr, !borrir.unsafe !0
+  ret ptr %ptr
+}
+
+define i64 @sys_munmap(ptr %addr, i64 %len) {
+entry:
+  %ret = call i64 asm sideeffect "syscall",
+    "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}"(
+      i64 11, ptr %addr, i64 %len
+    )
+  ret i64 %ret
+}
+
+define void @sys_exit(i64 %code) noreturn {
+entry:
+  call void asm sideeffect "syscall",
+    "{rax},{rdi},~{rcx},~{r11},~{memory}"(
+      i64 60, i64 %code
+    )
+  unreachable
+}
+
+!0 = !{!"borrir.unsafe"}`,
+  },
+  {
+    id: "libir/alloc.ll",
+    desc: "Page-backed owned heap allocator (mmap / munmap)",
+    code: `; libir/alloc.ll — page-backed owned heap allocator in pure LLVM IR (no libc).
+target triple = "x86_64-unknown-linux-gnu"
+
+declare noalias ptr @sys_mmap(i64)
+declare i64 @sys_munmap(ptr, i64)
+
+define noalias ptr @libir_alloc(i64 %size) {
+entry:
+  %total = add i64 %size, 8
+  %raw = call noalias ptr @sys_mmap(i64 %total)
+  store i64 %total, ptr %raw, align 8
+  %user = getelementptr inbounds i8, ptr %raw, i64 8
+  ret ptr %user
+}
+
+define void @libir_free(ptr %p) {
+entry:
+  %hdr = getelementptr inbounds i8, ptr %p, i64 -8
+  %total = load i64, ptr %hdr, align 8
+  %rc = call i64 @sys_munmap(ptr %hdr, i64 %total)
+  ret void
+}`,
+  },
+  {
+    id: "libir/io.ll",
+    desc: "Stdout/stderr writers and stack-buffered i64 formatter",
+    code: `; libir/io.ll — stdout/stderr printing and integer formatting in pure LLVM IR.
+target triple = "x86_64-unknown-linux-gnu"
+
+declare i64 @sys_write(i64, ptr readonly, i64)
+@libir_nl = private unnamed_addr constant [1 x i8] c"\\0A", align 1
+
+define i64 @libir_write(ptr readonly %buf, i64 %len) {
+entry:
+  %n = call i64 @sys_write(i64 1, ptr readonly %buf, i64 %len)
+  ret i64 %n
+}
+
+define void @libir_println(ptr readonly %buf, i64 %len) {
+entry:
+  %n1 = call i64 @sys_write(i64 1, ptr readonly %buf, i64 %len)
+  %n2 = call i64 @sys_write(i64 1, ptr readonly @libir_nl, i64 1)
+  ret void
+}`,
+  },
+  {
+    id: "packages/ir-hash",
+    desc: "Bitcode package: FNV-1a 64-bit hash & hex encoder",
+    code: `; packages/ir-hash/src/hash.ll — FNV-1a 64-bit hash & hex encoder (.bc package).
+target triple = "x86_64-unknown-linux-gnu"
+
+@hex_digits = private unnamed_addr constant [16 x i8] c"0123456789abcdef", align 1
+
+define i64 @ir_hash_fnv1a(ptr readonly %data, i64 %len) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next_i, %body ]
+  %h = phi i64 [ -3750763034362895579, %entry ], [ %next_h, %body ]
+  %done = icmp eq i64 %i, %len
+  br i1 %done, label %exit, label %body
+
+body:
+  %p = getelementptr inbounds i8, ptr %data, i64 %i
+  %byte = load i8, ptr %p, align 1
+  %byte64 = zext i8 %byte to i64
+  %xored = xor i64 %h, %byte64
+  %next_h = mul i64 %xored, 1099511628211
+  %next_i = add i64 %i, 1
+  br label %loop
+
+exit:
+  ret i64 %h
+}`,
+  },
+];
