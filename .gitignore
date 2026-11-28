@@ -1,0 +1,8 @@
+/target
+/result
+/result-*
+/.borrir
+/dist
+/site/pkg
+*.bc
+*.o

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/borrir-core",
+    "crates/borrir-cli",
+    "crates/borrir-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/fzakaria/borrir"
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
