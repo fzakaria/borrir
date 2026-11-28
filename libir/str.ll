@@ -1,7 +1,7 @@
 ; libir/str.ll — byte slice utilities in pure LLVM IR.
 target triple = "x86_64-unknown-linux-gnu"
 
-define i64 @libir_strlen(ptr readonly %s) {
+define i64 @libir_strlen(ptr readonly %s) nobuiltin {
 entry:
   br label %loop
 
@@ -48,7 +48,7 @@ not_equal:
   ret i1 false
 }
 
-define void @libir_memcpy(ptr noalias %dst, ptr readonly %src, i64 %len) {
+define void @libir_memcpy(ptr noalias %dst, ptr readonly %src, i64 %len) nobuiltin {
 entry:
   br label %loop
 

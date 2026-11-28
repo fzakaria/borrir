@@ -1,0 +1,13 @@
+[package]
+name = "borrir-cli"
+description = "Borrow checker, zero-libc LLVM IR compiler, and bitcode package manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "borrir"
+path = "src/main.rs"
+
+[dependencies]
+borrir-core = { path = "../borrir-core" }
