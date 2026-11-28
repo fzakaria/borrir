@@ -1,6 +1,6 @@
 import { checkIr, initWasm } from "./wasm.js";
 import { LIBIR_CATALOG, PRESETS } from "./presets.js";
-import { renderGraphsSvg } from "./graph.js";
+import { renderDotInto } from "./graph.js";
 import { highlightLlvmIr } from "./highlight.js";
 
 // Stamped by nix/site.nix at build time.
@@ -115,7 +115,7 @@ function runCheck() {
   diagOut.innerHTML = colorizeDiagText(res.text || "");
   dotOut.textContent = res.dot || "";
   renderRoots(res.graphs || []);
-  graphSvg.innerHTML = renderGraphsSvg(res.graphs || []);
+  renderDotInto(graphSvg, res.dot || "");
 
   if (res.ok) {
     statusEl.className = "status-pill ok";
@@ -250,13 +250,13 @@ function loadFromUrl() {
   const hash = location.hash.replace(/^#/, "");
   if (hash === "libir" || hash === "rules") {
     switchLane(hash);
-    selectPreset("use-after-move");
+    selectPreset("loop-free");
     return;
   }
   if (PRESETS.some((p) => p.id === hash)) {
     selectPreset(hash);
   } else {
-    selectPreset("use-after-move");
+    selectPreset("loop-free");
   }
 }
 

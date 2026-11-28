@@ -39,6 +39,10 @@ in
     check_bug ${../examples/bugs/dangling-stack.ll} E0005
     check_bug ${../examples/bugs/heap-leak.ll} E0007
     check_bug ${../examples/bugs/branch-free.ll} E0008
+    check_bug ${../examples/bugs/loop-free.ll} E0008
+    check_bug ${../examples/bugs/loop-free.ll} E0002
+    check_bug ${../examples/bugs/switch-handler.ll} E0001
+    check_bug ${../examples/bugs/switch-handler.ll} E0007
 
     touch $out
   '';
@@ -82,14 +86,38 @@ in
     touch $out
   '';
 
-  # Verify the static site tree assembled with its hashed assets and wasm binary.
-  site-check = pkgs.runCommand "borrir-site-check" { } ''
-    test -f ${site}/index.html
-    test -f ${site}/style.css
-    test -f ${site}/js.*/app.js
-    test -f ${site}/pkg/borrir_wasm.wasm
-    touch $out
-  '';
+  # Verify the static site tree assembled and that vendored Graphviz WASM renders real DOT.
+  site-check =
+    pkgs.runCommand "borrir-site-check"
+      {
+        nativeBuildInputs = [
+          pkgs.nodejs
+          borrir
+        ];
+      }
+      ''
+        test -f ${site}/index.html
+        test -f ${site}/style.css
+        test -f ${site}/js.*/app.js
+        test -f ${site}/vendor/viz.mjs
+        test -f ${site}/pkg/borrir_wasm.wasm
+
+        borrir graph ${../examples/bugs/loop-free.ll} > loop.dot
+        node --input-type=module - <<'EOF'
+        import fs from "node:fs";
+        import { instance } from "${site}/vendor/viz.mjs";
+
+        const dot = fs.readFileSync("loop.dot", "utf8");
+        const viz = await instance();
+        const svg = viz.renderString(dot, { format: "svg" });
+        if (!svg.includes("<svg") || !svg.includes("loop_head")) {
+          console.error("unexpected svg output");
+          process.exit(1);
+        }
+        console.log("viz.mjs rendered loop-free CFG to", svg.length, "bytes of SVG");
+        EOF
+        touch $out
+      '';
 }
 // lib.optionalAttrs (system == "x86_64-linux") {
   # Build, run, and verify real zero-libc x86_64 static ELF binaries + .bc packaging!

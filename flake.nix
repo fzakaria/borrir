@@ -43,8 +43,18 @@
           # borrir-core compiled to wasm32-unknown-unknown and shrunk with wasm-opt
           wasm = import ./nix/wasm.nix { inherit pkgs; };
 
+          # pinned browser dependencies (Graphviz WASM via @viz-js/viz)
+          vendor = import ./nix/vendor.nix { inherit pkgs; };
+
           # the static playground & docs site that pages.yml deploys
-          site = import ./nix/site.nix { inherit pkgs wasm commit; };
+          site = import ./nix/site.nix {
+            inherit
+              pkgs
+              wasm
+              vendor
+              commit
+              ;
+          };
         }
       );
 

@@ -1,17 +1,19 @@
 # `nix build .#site`: the static GitHub Pages bundle (`index.html`, `style.css`,
-# hashed `js.<hash>/`, and `pkg/borrir_wasm.wasm`).
+# hashed `js.<hash>/`, `vendor/viz.mjs`, and `pkg/borrir_wasm.wasm`).
 {
   pkgs,
   wasm,
+  vendor,
   commit ? "main",
 }:
 pkgs.runCommand "borrir-site" { } ''
   mkdir -p $out
   cp -r ${../site}/. $out/
   chmod -R u+w $out
-  rm -rf $out/pkg
+  rm -rf $out/pkg $out/vendor
   cp -r ${wasm}/pkg $out/pkg
-  chmod -R u+w $out/pkg
+  cp -r ${vendor} $out/vendor
+  chmod -R u+w $out/pkg $out/vendor
 
   # Stamp the Nix store path into the footer and the git commit into repo links.
   substituteInPlace $out/js/app.js \

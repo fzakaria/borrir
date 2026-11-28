@@ -476,10 +476,14 @@ button:hover {
 
 .graph-svg {
   overflow-x: auto;
+  text-align: center;
 }
-.graph-svg svg {
+.graph-svg svg.dot-svg {
   display: block;
+  margin: 0 auto;
   max-width: 100%;
+  max-height: 34rem;
+  width: auto;
   height: auto;
 }
 
