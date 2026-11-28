@@ -362,4 +362,28 @@ success:
 "#;
         assert!(codes(ir).is_empty(), "expected ok, got {:?}", codes(ir));
     }
+
+    #[test]
+    fn rejects_garbage_syntax() {
+        let bad_in_fn = r#"
+define i64 @f() {
+entry:
+  ret i64 0
+  abadsf
+}
+"#;
+        assert_eq!(codes(bad_in_fn), vec!["E0000"]);
+
+        let bad_top = "hello this is not llvm ir\n";
+        assert_eq!(codes(bad_top), vec!["E0000"]);
+
+        let bad_after_ret = r#"
+define i64 @g() {
+entry:
+  ret i64 0
+  %x = add i64 1, 2
+}
+"#;
+        assert_eq!(codes(bad_after_ret), vec!["E0000"]);
+    }
 }

@@ -92,9 +92,11 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                     continue;
                 }
 
-                // Multi-line switch or call support: join continuation lines inside brackets/parens.
+                // Multi-line switch, call, or inline asm support: join continuation lines
+                // inside brackets/parens or after a trailing comma.
                 let mut stmt = bcode.to_string();
-                while (!balanced_parens(&stmt) || !balanced_brackets(&stmt)) && i + 1 < lines.len()
+                while (!balanced_parens(&stmt) || !balanced_brackets(&stmt) || stmt.ends_with(','))
+                    && i + 1 < lines.len()
                 {
                     i += 1;
                     let next_c = strip_comment(lines[i]).trim();
@@ -126,10 +128,28 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                     });
                 }
 
-                let inst = parse_instruction(&stmt, next_inst_id, bline, braw);
-                next_inst_id += 1;
-                if let Some(ref mut blk) = current_block {
-                    blk.instructions.push(inst);
+                match parse_instruction(&stmt, next_inst_id, bline, braw) {
+                    Ok(inst) => {
+                        next_inst_id += 1;
+                        if let Some(ref mut blk) = current_block {
+                            if blk
+                                .instructions
+                                .last()
+                                .map(|prev| is_terminator(&prev.kind))
+                                .unwrap_or(false)
+                            {
+                                errors.push(ParseError {
+                                    message: format!(
+                                        "unexpected instruction after terminator in block `{}` (expected a new block label or `}}`)",
+                                        blk.label
+                                    ),
+                                    span: inst.span.clone(),
+                                });
+                            }
+                            blk.instructions.push(inst);
+                        }
+                    }
+                    Err(e) => errors.push(e),
                 }
                 i += 1;
             }
@@ -155,6 +175,14 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                 span: decl.span,
             });
             continue;
+        }
+
+        if !is_valid_top_level_directive(code) {
+            let tok = code.split_whitespace().next().unwrap_or(code);
+            errors.push(ParseError {
+                message: format!("unexpected top-level syntax `{tok}`"),
+                span: Span::from_line(line_no, raw),
+            });
         }
 
         i += 1;
@@ -389,7 +417,12 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
     attrs
 }
 
-fn parse_instruction(stmt: &str, id: usize, line: usize, raw: &str) -> Instruction {
+fn parse_instruction(
+    stmt: &str,
+    id: usize,
+    line: usize,
+    raw: &str,
+) -> Result<Instruction, ParseError> {
     let meta = parse_trailing_metadata(stmt);
     let clean = strip_trailing_metadata(stmt);
 
@@ -399,6 +432,12 @@ fn parse_instruction(stmt: &str, id: usize, line: usize, raw: &str) -> Instructi
 
     let kind = if let Some(rest) = rhs.strip_prefix("alloca") {
         let ty = rest.split(',').next().unwrap_or("").trim().to_string();
+        if ty.is_empty() {
+            return Err(ParseError {
+                message: "`alloca` requires a type operand".to_string(),
+                span,
+            });
+        }
         InstKind::Alloca { ty }
     } else if rhs.starts_with("load ") {
         parse_load(rhs)
@@ -431,18 +470,103 @@ fn parse_instruction(stmt: &str, id: usize, line: usize, raw: &str) -> Instructi
     } else if rhs == "unreachable" {
         InstKind::Unreachable
     } else {
-        let opcode = rhs.split_whitespace().next().unwrap_or("").to_string();
+        let opcode = rhs.split_whitespace().next().unwrap_or("");
+        if !is_valid_llvm_opcode(opcode) {
+            return Err(ParseError {
+                message: format!("unknown LLVM IR instruction `{opcode}`"),
+                span,
+            });
+        }
         let operands = extract_all_regs(rhs);
-        InstKind::Other { opcode, operands }
+        InstKind::Other {
+            opcode: opcode.to_string(),
+            operands,
+        }
     };
 
-    Instruction {
+    Ok(Instruction {
         id,
         result,
         kind,
         meta,
         span,
-    }
+    })
+}
+
+fn is_terminator(kind: &InstKind) -> bool {
+    matches!(
+        kind,
+        InstKind::Ret { .. }
+            | InstKind::Br { .. }
+            | InstKind::Switch { .. }
+            | InstKind::Unreachable
+    )
+}
+
+fn is_valid_top_level_directive(code: &str) -> bool {
+    code.starts_with("target ")
+        || code.starts_with("source_filename")
+        || code.starts_with("attributes ")
+        || code.starts_with('!')
+        || code.starts_with('%') && code.contains('=')
+        || code.starts_with('$') && code.contains('=')
+        || code.starts_with("module asm")
+        || code.starts_with("uselistorder")
+}
+
+fn is_valid_llvm_opcode(op: &str) -> bool {
+    matches!(
+        op,
+        "fneg"
+            | "add"
+            | "fadd"
+            | "sub"
+            | "fsub"
+            | "mul"
+            | "fmul"
+            | "udiv"
+            | "sdiv"
+            | "fdiv"
+            | "urem"
+            | "srem"
+            | "frem"
+            | "shl"
+            | "lshr"
+            | "ashr"
+            | "and"
+            | "or"
+            | "xor"
+            | "extractelement"
+            | "insertelement"
+            | "shufflevector"
+            | "extractvalue"
+            | "insertvalue"
+            | "fence"
+            | "cmpxchg"
+            | "atomicrmw"
+            | "trunc"
+            | "zext"
+            | "sext"
+            | "fptrunc"
+            | "fpext"
+            | "fptoui"
+            | "fptosi"
+            | "uitofp"
+            | "sitofp"
+            | "icmp"
+            | "fcmp"
+            | "freeze"
+            | "va_arg"
+            | "landingpad"
+            | "catchpad"
+            | "cleanuppad"
+            | "resume"
+            | "catchswitch"
+            | "catchret"
+            | "cleanupret"
+            | "indirectbr"
+            | "callbr"
+    )
 }
 
 fn parse_trailing_metadata(stmt: &str) -> PtrAttrs {
