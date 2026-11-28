@@ -59,6 +59,14 @@ function themeSvg(svg) {
     if (!f || f === "#000000" || f === "black") {
       text.setAttribute("fill", "var(--fg)");
     }
+    const fam = (text.getAttribute("font-family") || "").toLowerCase();
+    if (fam.includes("courier") || fam.includes("mono")) {
+      text.setAttribute("font-family", "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace");
+      const sz = parseFloat(text.getAttribute("font-size") || "10");
+      if (!Number.isNaN(sz)) {
+        text.setAttribute("font-size", (sz * 0.92).toFixed(2));
+      }
+    }
   }
 
   svg.removeAttribute("width");

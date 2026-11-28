@@ -255,28 +255,31 @@ fn render_span_line(
 pub fn render_dot(result: &CheckResult) -> String {
     let mut out = String::new();
     out.push_str("digraph borrir {\n");
-    out.push_str("  graph [rankdir=TB, bgcolor=\"transparent\", pad=\"0.2\", ranksep=\"0.42\", nodesep=\"0.35\", fontname=\"Helvetica\"];\n");
-    out.push_str("  node [shape=box, style=\"rounded,filled\", fontname=\"monospace\", fontsize=10, margin=\"0.14,0.09\"];\n");
+    out.push_str("  graph [rankdir=TB, bgcolor=\"transparent\", pad=\"0.25\", ranksep=\"0.42\", nodesep=\"0.38\", fontname=\"Helvetica\"];\n");
+    out.push_str("  node [shape=box, style=\"rounded,filled\", fontname=\"Courier\", fontsize=10, margin=\"0.20,0.10\"];\n");
     out.push_str("  edge [arrowsize=0.7, fontname=\"Helvetica\", fontsize=9, color=\"#6a6a6a\", fontcolor=\"#6a6a6a\"];\n");
 
     for (fi, g) in result.graphs.iter().enumerate() {
         out.push_str(&format!("  subgraph cluster_{fi} {{\n"));
         out.push_str(&format!(
-            "    label=\"{}\"; style=\"rounded,dashed\"; color=\"#9a9a9a\"; fontname=\"monospace\"; fontsize=11;\n",
+            "    label=\"{}\"; style=\"rounded,dashed\"; color=\"#9a9a9a\"; fontname=\"Courier\"; fontsize=11; margin=\"14\";\n",
             escape_dot(&g.name)
         ));
 
         for blk in &g.blocks {
             let id = format!("f{fi}_{}", sanitize_id(&blk.label));
-            let mut lines = vec![format!("{}:  ({} inst)", blk.label, blk.inst_count)];
+            let mut lines = vec![format!("{}: ({} inst)", blk.label, blk.inst_count)];
             if !blk.entry_state.is_empty() {
-                lines.push(format!("in: {}", blk.entry_state.join(", ")));
+                lines.push(truncate_label(
+                    &format!("in: {}", blk.entry_state.join(", ")),
+                    36,
+                ));
             }
             for ev in g.events.iter().filter(|e| e.block == blk.label) {
-                lines.push(format!("L{}: {}", ev.line, ev.detail));
+                lines.push(truncate_label(&format!("L{}: {}", ev.line, ev.detail), 36));
             }
             if let Some(term) = &blk.terminator {
-                lines.push(format!("-> {term}"));
+                lines.push(truncate_label(&format!("-> {term}"), 36));
             }
             let (fill, border, penwidth) = if blk.has_error {
                 ("#fde8e8", "#c94f4f", "1.8")
@@ -322,6 +325,16 @@ pub fn render_dot(result: &CheckResult) -> String {
 
     out.push_str("}\n");
     out
+}
+
+fn truncate_label(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
 }
 
 fn sanitize_id(s: &str) -> String {
