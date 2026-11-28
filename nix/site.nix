@@ -15,7 +15,11 @@ pkgs.runCommand "borrir-site" { } ''
   cp -r ${vendor} $out/vendor
   chmod -R u+w $out/pkg $out/vendor
 
-  # Stamp the Nix store path into the footer and the git commit into repo links.
+  # Stamp the Nix store path, git commit, and WASM content hash so deploys never
+  # serve a stale cached .wasm alongside new JS.
+  wasm_hash=$(sha256sum $out/pkg/borrir_wasm.wasm | cut -c1-12)
+  substituteInPlace $out/js/wasm.js \
+    --replace-fail 'pkg/borrir_wasm.wasm' "pkg/borrir_wasm.wasm?v=$wasm_hash"
   substituteInPlace $out/js/app.js \
     --replace-fail "__STORE_PATH__" "$out" \
     --replace-fail "__COMMIT__" "${commit}"

@@ -81,7 +81,6 @@
               <a class="active" href="#" data-out="both">Split</a>
               <a href="#" data-out="diag">Diagnostics</a>
               <a href="#" data-out="graph">CFG Graph</a>
-              <a href="#" data-out="dot">DOT</a>
             </div>
           </div>
 
@@ -92,10 +91,10 @@
           <div id="graph-panel" class="graph-panel">
             <div id="roots-bar" class="roots-bar"></div>
             <div id="graph-svg" class="graph-svg"></div>
-          </div>
-
-          <div id="dot-panel" class="dot-panel" hidden>
-            <pre id="dot-output" class="diag-pre"></pre>
+            <details class="dot-details">
+              <summary class="muted">Graphviz DOT source</summary>
+              <pre id="dot-output" class="diag-pre"></pre>
+            </details>
           </div>
         </div>
       </div>

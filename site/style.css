@@ -486,6 +486,16 @@ button:hover {
   width: auto;
   height: auto;
 }
+.dot-details {
+  margin-top: 0.6rem;
+  border-top: 1px solid var(--line);
+  padding-top: 0.4rem;
+  font-size: 12px;
+}
+.dot-details summary {
+  cursor: pointer;
+  user-select: none;
+}
 
 .libir-grid {
   display: grid;

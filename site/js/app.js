@@ -23,7 +23,6 @@ const copyLinkBtn = document.getElementById("copy-link");
 
 const diagPanel = document.getElementById("diag-panel");
 const graphPanel = document.getElementById("graph-panel");
-const dotPanel = document.getElementById("dot-panel");
 
 let ready = false;
 
@@ -180,9 +179,8 @@ function setupOutTabs() {
       e.preventDefault();
       const mode = a.dataset.out;
       for (const t of tabs) t.classList.toggle("active", t === a);
-      diagPanel.hidden = mode === "graph" || mode === "dot";
-      graphPanel.hidden = mode === "diag" || mode === "dot";
-      dotPanel.hidden = mode !== "dot";
+      diagPanel.hidden = mode === "graph";
+      graphPanel.hidden = mode === "diag";
     });
   }
 }
