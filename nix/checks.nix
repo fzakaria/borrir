@@ -1,0 +1,114 @@
+# `nix flake check`: verifies the borrow checker, zero-libc binaries, bitcode
+# package verification, WASM module execution, and static site assembly.
+{
+  pkgs,
+  self,
+  system,
+  borrir,
+  wasm,
+  site,
+}:
+let
+  inherit (pkgs) lib;
+in
+{
+  inherit borrir wasm site;
+
+  # Verify libir, ir-hash, and every intentional bug example.
+  borrow-checks = pkgs.runCommand "borrir-borrow-checks" { nativeBuildInputs = [ borrir ]; } ''
+    borrir check ${../libir} ${../packages/ir-hash/src/hash.ll}
+
+    check_bug() {
+      local file="$1"
+      local code="$2"
+      local diag_out
+      if diag_out=$(borrir check --no-color "$file" 2>&1); then
+        echo "FAIL: $file unexpectedly passed"
+        exit 1
+      fi
+      if ! echo "$diag_out" | grep -q "error\[$code\]"; then
+        echo "FAIL: $file did not report $code"
+        echo "$diag_out"
+        exit 1
+      fi
+    }
+
+    check_bug ${../examples/bugs/use-after-move.ll} E0001
+    check_bug ${../examples/bugs/double-free.ll} E0002
+    check_bug ${../examples/bugs/mutable-alias.ll} E0003
+    check_bug ${../examples/bugs/dangling-stack.ll} E0005
+    check_bug ${../examples/bugs/heap-leak.ll} E0007
+    check_bug ${../examples/bugs/branch-free.ll} E0008
+
+    touch $out
+  '';
+
+  # Drive the real compiled WebAssembly module from Node to verify the browser engine.
+  wasm-check = pkgs.runCommand "borrir-wasm-check" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    node --input-type=module - <<'EOF'
+    import fs from "node:fs";
+
+    const bytes = fs.readFileSync("${wasm}/pkg/borrir_wasm.wasm");
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const { memory, borrir_alloc, borrir_dealloc, borrir_check_json } = instance.exports;
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    function check(src) {
+      const b = enc.encode(src);
+      const p = borrir_alloc(b.length);
+      new Uint8Array(memory.buffer, p, b.length).set(b);
+      const packed = borrir_check_json(p, b.length, 0);
+      borrir_dealloc(p, b.length);
+      const op = Number(packed >> 32n);
+      const ol = Number(packed & 0xffffffffn);
+      const out = new Uint8Array(memory.buffer, op, ol).slice();
+      borrir_dealloc(op, ol);
+      return JSON.parse(dec.decode(out));
+    }
+
+    const bad = check(`define ptr @f() { entry:\n %x = alloca i64\n ret ptr %x\n}`);
+    if (bad.ok || bad.diagnostics[0]?.code !== "E0005") {
+      console.error("unexpected bad result:", bad);
+      process.exit(1);
+    }
+    const good = check(`define i64 @g(ptr readonly %p) { entry:\n %v = load i64, ptr %p\n ret i64 %v\n}`);
+    if (!good.ok) {
+      console.error("unexpected good result:", good);
+      process.exit(1);
+    }
+    console.log("wasm-check ok:", bad.diagnostics[0].code, "and ok=true");
+    EOF
+    touch $out
+  '';
+
+  # Verify the static site tree assembled with its hashed assets and wasm binary.
+  site-check = pkgs.runCommand "borrir-site-check" { } ''
+    test -f ${site}/index.html
+    test -f ${site}/style.css
+    test -f ${site}/js.*/app.js
+    test -f ${site}/pkg/borrir_wasm.wasm
+    touch $out
+  '';
+}
+// lib.optionalAttrs (system == "x86_64-linux") {
+  # Build, run, and verify real zero-libc x86_64 static ELF binaries + .bc packaging!
+  e2e-x86_64 = pkgs.runCommand "borrir-e2e-x86_64" { nativeBuildInputs = [ borrir ]; } ''
+    cp -r ${self} tree
+    chmod -R u+w tree
+    cd tree
+
+    out_hello=$(borrir run examples/hello-world)
+    echo "$out_hello"
+    echo "$out_hello" | grep -q "hello from borrow-checked LLVM IR! pid="
+
+    out_hash=$(borrir run examples/hash-demo)
+    echo "$out_hash"
+    echo "$out_hash" | grep -q 'fnv1a("vibe-coded-in-ir") = 08ce89a27d984c1f'
+
+    borrir pkg pack packages/ir-hash
+    borrir pkg verify packages/ir-hash/dist/ir-hash-0.1.0.bc
+
+    touch $out
+  '';
+}
