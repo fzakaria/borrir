@@ -20,6 +20,9 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
+      # The git commit stamped into GitHub source links on the static site.
+      commit = self.rev or "main";
+
       app = program: {
         type = "app";
         program = pkgs-program program;
@@ -41,7 +44,7 @@
           wasm = import ./nix/wasm.nix { inherit pkgs; };
 
           # the static playground & docs site that pages.yml deploys
-          site = import ./nix/site.nix { inherit pkgs wasm; };
+          site = import ./nix/site.nix { inherit pkgs wasm commit; };
         }
       );
 

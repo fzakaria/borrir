@@ -19,13 +19,6 @@
   <body>
     <header class="site">
       <h1><a href=".">borrIR</a></h1>
-      <nav class="site">
-        <a href="#playground" data-jump="playground">Playground</a>
-        <a href="#libir" data-jump="libir">libir &amp; Packages</a>
-        <a href="#rules" data-jump="rules">Rules</a>
-        <a href="https://fzakaria.com/">Blog</a>
-        <a href="https://github.com/fzakaria/borrir">GitHub</a>
-      </nav>
     </header>
 
     <p class="intro">
@@ -40,7 +33,7 @@
     <nav id="lanes">
       <a class="active" href="#playground" data-lane="playground">Playground</a>
       <a href="#libir" data-lane="libir">libir &amp; Bitcode Packages</a>
-      <a href="#rules" data-lane="rules">Rules &amp; IR vs. Rust</a>
+      <a href="#rules" data-lane="rules">Rules</a>
     </nav>
 
     <section class="lane" data-lane="playground">
@@ -65,16 +58,19 @@
             <span class="pane-title">LLVM IR (<code>playground.ll</code>)</span>
             <span id="preset-caption" class="muted"></span>
           </div>
-          <div class="editor-wrap">
+          <div class="editor-wrap" id="editor-wrap">
             <div id="gutter" class="gutter" aria-hidden="true"></div>
-            <textarea
-              id="ir-input"
-              spellcheck="false"
-              autocapitalize="off"
-              autocomplete="off"
-              autocorrect="off"
-              aria-label="LLVM IR source code"
-            ></textarea>
+            <div class="editor-stage">
+              <pre id="ir-highlight" class="ir-highlight" aria-hidden="true"></pre>
+              <textarea
+                id="ir-input"
+                spellcheck="false"
+                autocapitalize="off"
+                autocomplete="off"
+                autocorrect="off"
+                aria-label="LLVM IR source code"
+              ></textarea>
+            </div>
           </div>
         </div>
 
@@ -118,62 +114,14 @@
         <div class="libir-list" id="libir-list"></div>
         <div class="libir-detail">
           <div class="pane-head">
-            <span id="libir-title" class="pane-title">libir/sys.ll</span>
+            <span class="pane-title">
+              <a id="libir-title" href="#" target="_blank" rel="noopener">libir/sys.ll</a>
+            </span>
             <button id="libir-open" type="button">Open in Playground →</button>
           </div>
           <pre id="libir-code" class="code-view"></pre>
         </div>
       </div>
-
-      <h3>Linux x86_64 syscalls wrapped in <code>libir/sys.ll</code></h3>
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Symbol</th>
-            <th><code>%rax</code></th>
-            <th>Signature</th>
-            <th>Ownership contract</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><code>@sys_read</code></td>
-            <td><code>0</code></td>
-            <td><code>(i64 %fd, ptr noalias %buf, i64 %len) -&gt; i64</code></td>
-            <td>Exclusive mutable borrow of destination buffer</td>
-          </tr>
-          <tr>
-            <td><code>@sys_write</code></td>
-            <td><code>1</code></td>
-            <td><code>(i64 %fd, ptr readonly %buf, i64 %len) -&gt; i64</code></td>
-            <td>Shared immutable borrow of source buffer</td>
-          </tr>
-          <tr>
-            <td><code>@sys_mmap</code></td>
-            <td><code>9</code></td>
-            <td><code>(i64 %len) -&gt; noalias ptr</code></td>
-            <td>Produces owned heap root (must be freed or returned)</td>
-          </tr>
-          <tr>
-            <td><code>@sys_munmap</code></td>
-            <td><code>11</code></td>
-            <td><code>(ptr %addr, i64 %len) -&gt; i64</code></td>
-            <td>Consumes owned pointer (subsequent access is <code>E0002</code>)</td>
-          </tr>
-          <tr>
-            <td><code>@sys_getpid</code></td>
-            <td><code>39</code></td>
-            <td><code>() -&gt; i64</code></td>
-            <td>Pure kernel query</td>
-          </tr>
-          <tr>
-            <td><code>@sys_exit</code></td>
-            <td><code>60</code></td>
-            <td><code>(i64 %code) -&gt; noreturn</code></td>
-            <td>Terminates process directly from <code>@_start</code></td>
-          </tr>
-        </tbody>
-      </table>
     </section>
 
     <section class="lane" data-lane="rules" hidden>
@@ -263,68 +211,60 @@
           </tbody>
         </table>
 
-        <h2>Does LLVM IR + borrIR = Rust?</h2>
-        <p>
-          No — and that is half the point. A borrow checker on bitcode buys memory and aliasing
-          safety, but Rust's frontend is doing far more than checking lifetimes:
-        </p>
+        <h2>Ownership Attributes</h2>
         <table class="data-table">
           <thead>
             <tr>
-              <th>Property</th>
-              <th>Rust + Cargo</th>
-              <th>LLVM IR + borrIR</th>
+              <th>Attribute / Metadata</th>
+              <th>Meaning in <code>borrIR</code></th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td>Memory &amp; aliasing safety</td>
-              <td>MIR borrow checker (NLL / Polonius)</td>
-              <td>CFG dataflow + SSA liveness (<code>E0001</code>–<code>E0008</code>)</td>
+              <td><code>noalias ptr</code> (return)</td>
+              <td>Produces an owned heap root that must be freed or returned on every path.</td>
             </tr>
             <tr>
-              <td>Semantic invariants</td>
-              <td>Newtypes (<code>String</code> is UTF-8, <code>NonZeroU64</code>)</td>
+              <td><code>ptr readonly</code></td>
               <td>
-                Gone — everything is bytes (<code>[N x i8]</code>) and opaque <code>ptr</code>
+                Shared immutable borrow (<code>&amp;T</code>); multiple aliases permitted, writes
+                rejected (<code>E0004</code>).
               </td>
             </tr>
             <tr>
-              <td>Generics &amp; traits</td>
-              <td>Checked before monomorphization</td>
-              <td>None — the LLM is now a stochastic monomorphizer</td>
+              <td><code>ptr noalias</code> (param)</td>
+              <td>
+                Exclusive mutable borrow (<code>&amp;mut T</code>); overlapping roots rejected
+                (<code>E0003</code>).
+              </td>
             </tr>
             <tr>
-              <td>Error handling</td>
-              <td><code>Result&lt;T, E&gt;</code>, exhaustiveness, <code>?</code></td>
-              <td>Manual tagged structs and hoping you checked the tag</td>
+              <td><code>ptr "borrir.own"</code></td>
+              <td>
+                Moves ownership into the callee; caller cannot access afterward
+                (<code>E0001</code>).
+              </td>
             </tr>
             <tr>
-              <td>Hello-world static ELF</td>
-              <td>~400 KB – 4 MB (musl / glibc)</td>
-              <td>~1 KB (zero libc, raw <code>syscall</code>)</td>
-            </tr>
-            <tr>
-              <td>Human readability</td>
-              <td>Readable</td>
-              <td>Good luck reading line 4,218 of AI-emitted <code>.ll</code></td>
+              <td><code>!borrir.unsafe</code></td>
+              <td>
+                Escape hatch for low-level primitives (such as <code>@sys_mmap</code>'s
+                <code>inttoptr</code>).
+              </td>
             </tr>
           </tbody>
         </table>
-
-        <h2>CLI Quickstart</h2>
-        <pre
-          class="code-view"
-        ><code>$ nix run github:fzakaria/borrir -- check examples/bugs/use-after-move.ll
-$ nix run github:fzakaria/borrir -- run examples/hash-demo
-$ nix run github:fzakaria/borrir -- pkg pack packages/ir-hash
-$ nix run github:fzakaria/borrir -- pkg verify packages/ir-hash/dist/ir-hash-0.1.0.bc</code></pre>
       </div>
     </section>
 
-    <footer class="site-footer muted">
-      <span>borrIR · pure Rust core compiled to WebAssembly · MIT License</span>
-      <span><a href="https://github.com/fzakaria/borrir">source</a></span>
+    <footer class="muted">
+      Made with ❤️ by
+      <a href="https://fzakaria.com">Farid Zakaria</a>
+      ·
+      <a href="https://github.com/fzakaria/borrir/blob/main/LICENSE">MIT</a>
+      ·
+      <a href="https://github.com/fzakaria/borrir">GitHub</a>
+      <div id="store" hidden><code id="store-path-footer"></code></div>
     </footer>
 
     <script type="module" src="js/app.js"></script>

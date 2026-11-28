@@ -1,6 +1,10 @@
 # `nix build .#site`: the static GitHub Pages bundle (`index.html`, `style.css`,
 # hashed `js.<hash>/`, and `pkg/borrir_wasm.wasm`).
-{ pkgs, wasm }:
+{
+  pkgs,
+  wasm,
+  commit ? "main",
+}:
 pkgs.runCommand "borrir-site" { } ''
   mkdir -p $out
   cp -r ${../site}/. $out/
@@ -8,6 +12,11 @@ pkgs.runCommand "borrir-site" { } ''
   rm -rf $out/pkg
   cp -r ${wasm}/pkg $out/pkg
   chmod -R u+w $out/pkg
+
+  # Stamp the Nix store path into the footer and the git commit into repo links.
+  substituteInPlace $out/js/app.js \
+    --replace-fail "__STORE_PATH__" "$out" \
+    --replace-fail "__COMMIT__" "${commit}"
 
   # Content-hash the JS module tree and CSS so deploys never serve mismatched pairs.
   hash=$(find $out/js -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)

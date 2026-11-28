@@ -216,6 +216,7 @@ entry:
 export const LIBIR_CATALOG = [
   {
     id: "libir/sys.ll",
+    path: "libir/sys.ll",
     desc: "Raw Linux x86_64 syscalls + @_start entry",
     code: `; libir/sys.ll — raw Linux x86_64 syscalls and _start entry point (zero libc).
 target triple = "x86_64-unknown-linux-gnu"
@@ -270,6 +271,7 @@ entry:
   },
   {
     id: "libir/alloc.ll",
+    path: "libir/alloc.ll",
     desc: "Page-backed owned heap allocator (mmap / munmap)",
     code: `; libir/alloc.ll — page-backed owned heap allocator in pure LLVM IR (no libc).
 target triple = "x86_64-unknown-linux-gnu"
@@ -296,6 +298,7 @@ entry:
   },
   {
     id: "libir/io.ll",
+    path: "libir/io.ll",
     desc: "Stdout/stderr writers and stack-buffered i64 formatter",
     code: `; libir/io.ll — stdout/stderr printing and integer formatting in pure LLVM IR.
 target triple = "x86_64-unknown-linux-gnu"
@@ -317,7 +320,55 @@ entry:
 }`,
   },
   {
+    id: "libir/str.ll",
+    path: "libir/str.ll",
+    desc: "Byte slice helpers marked nobuiltin (strlen, streq, memcpy)",
+    code: `; libir/str.ll — byte slice utilities in pure LLVM IR.
+target triple = "x86_64-unknown-linux-gnu"
+
+define i64 @libir_strlen(ptr readonly %s) nobuiltin {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %p = getelementptr inbounds i8, ptr %s, i64 %i
+  %ch = load i8, ptr %p, align 1
+  %is_nul = icmp eq i8 %ch, 0
+  br i1 %is_nul, label %done, label %cont
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret i64 %i
+}
+
+define void @libir_memcpy(ptr noalias %dst, ptr readonly %src, i64 %len) nobuiltin {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %copy ]
+  %done = icmp eq i64 %i, %len
+  br i1 %done, label %exit, label %copy
+
+copy:
+  %ps = getelementptr inbounds i8, ptr %src, i64 %i
+  %b = load i8, ptr %ps, align 1
+  %pd = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %b, ptr %pd, align 1
+  %next = add i64 %i, 1
+  br label %loop
+
+exit:
+  ret void
+}`,
+  },
+  {
     id: "packages/ir-hash",
+    path: "packages/ir-hash/src/hash.ll",
     desc: "Bitcode package: FNV-1a 64-bit hash & hex encoder",
     code: `; packages/ir-hash/src/hash.ll — FNV-1a 64-bit hash & hex encoder (.bc package).
 target triple = "x86_64-unknown-linux-gnu"

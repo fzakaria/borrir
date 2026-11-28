@@ -1,8 +1,15 @@
 import { checkIr, initWasm } from "./wasm.js";
 import { LIBIR_CATALOG, PRESETS } from "./presets.js";
 import { renderGraphsSvg } from "./graph.js";
+import { highlightLlvmIr } from "./highlight.js";
+
+// Stamped by nix/site.nix at build time.
+const STORE_PATH = "__STORE_PATH__";
+const COMMIT = "__COMMIT__";
+const REPO_URL = "https://github.com/fzakaria/borrir";
 
 const irInput = document.getElementById("ir-input");
+const irHighlight = document.getElementById("ir-highlight");
 const gutter = document.getElementById("gutter");
 const statusEl = document.getElementById("status");
 const diagOut = document.getElementById("diag-output");
@@ -19,10 +26,14 @@ const graphPanel = document.getElementById("graph-panel");
 const dotPanel = document.getElementById("dot-panel");
 
 let ready = false;
-let currentPresetId = "use-after-move";
 
 function esc(s) {
   return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function repoBlobUrl(path) {
+  const ref = COMMIT && !COMMIT.startsWith("__") ? COMMIT : "main";
+  return `${REPO_URL}/blob/${ref}/${path}`;
 }
 
 function colorizeDiagText(text) {
@@ -61,7 +72,7 @@ function colorizeDiagText(text) {
     .join("\n");
 }
 
-function renderGutter(source, diags) {
+function renderEditor(source, diags) {
   const errLines = new Set();
   const warnLines = new Set();
   for (const d of diags) {
@@ -75,6 +86,7 @@ function renderGutter(source, diags) {
     html += `<div class="${cls}">${i}</div>`;
   }
   gutter.innerHTML = html;
+  irHighlight.innerHTML = highlightLlvmIr(source, errLines, warnLines);
 }
 
 function renderRoots(graphs) {
@@ -90,13 +102,16 @@ function renderRoots(graphs) {
 }
 
 function runCheck() {
-  if (!ready) return;
   const source = irInput.value;
+  if (!ready) {
+    renderEditor(source, []);
+    return;
+  }
   const t0 = performance.now();
   const res = checkIr(source, strictToggle.checked);
   const dt = (performance.now() - t0).toFixed(2);
 
-  renderGutter(source, res.diagnostics || []);
+  renderEditor(source, res.diagnostics || []);
   diagOut.innerHTML = colorizeDiagText(res.text || "");
   dotOut.textContent = res.dot || "";
   renderRoots(res.graphs || []);
@@ -114,7 +129,6 @@ function runCheck() {
 
 function selectPreset(id) {
   const p = PRESETS.find((x) => x.id === id) || PRESETS[0];
-  currentPresetId = p.id;
   irInput.value = p.code;
   presetCaption.textContent = p.caption;
   for (const a of presetsEl.querySelectorAll("a")) {
@@ -154,12 +168,7 @@ function setupLanes() {
     a.addEventListener("click", (e) => {
       e.preventDefault();
       switchLane(a.dataset.lane);
-    });
-  }
-  for (const a of document.querySelectorAll("nav.site a[data-jump]")) {
-    a.addEventListener("click", (e) => {
-      e.preventDefault();
-      switchLane(a.dataset.jump);
+      history.replaceState(null, "", `#${a.dataset.lane}`);
     });
   }
 }
@@ -187,8 +196,10 @@ function setupLibir() {
 
   function select(mod) {
     active = mod;
-    titleEl.textContent = mod.id;
-    codeEl.textContent = mod.code;
+    titleEl.textContent = mod.path;
+    titleEl.href = repoBlobUrl(mod.path);
+    titleEl.title = `View ${mod.path} on GitHub`;
+    codeEl.innerHTML = highlightLlvmIr(mod.code);
     for (const b of listEl.querySelectorAll("button")) {
       b.classList.toggle("active", b.dataset.id === mod.id);
     }
@@ -213,6 +224,15 @@ function setupLibir() {
   });
 
   select(LIBIR_CATALOG[0]);
+}
+
+function setupFooter() {
+  if (STORE_PATH && !STORE_PATH.startsWith("__")) {
+    const storeDiv = document.getElementById("store");
+    const storeCode = document.getElementById("store-path-footer");
+    storeCode.textContent = STORE_PATH;
+    storeDiv.hidden = false;
+  }
 }
 
 function loadFromUrl() {
@@ -244,6 +264,7 @@ setupPresets();
 setupLanes();
 setupOutTabs();
 setupLibir();
+setupFooter();
 
 irInput.addEventListener("input", () => {
   presetCaption.textContent = "edited";
