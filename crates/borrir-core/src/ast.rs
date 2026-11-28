@@ -1,0 +1,268 @@
+//! Source spans and AST types for parsed textual LLVM IR modules.
+
+/// A 1-based line and column span within an LLVM IR source file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+    pub text: String,
+}
+
+impl Span {
+    pub fn new(line: usize, col: usize, len: usize, text: impl Into<String>) -> Self {
+        Self {
+            line,
+            col,
+            len: len.max(1),
+            text: text.into(),
+        }
+    }
+
+    pub fn from_line(line: usize, raw_line: &str) -> Self {
+        let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = raw_line.trim();
+        Self {
+            line,
+            col: trimmed_start + 1,
+            len: trimmed.len().max(1),
+            text: raw_line.to_string(),
+        }
+    }
+
+    pub fn subspan(line: usize, raw_line: &str, needle: &str) -> Self {
+        if let Some(idx) = raw_line.find(needle) {
+            Self {
+                line,
+                col: idx + 1,
+                len: needle.len().max(1),
+                text: raw_line.to_string(),
+            }
+        } else {
+            Self::from_line(line, raw_line)
+        }
+    }
+}
+
+/// Ownership / aliasing attributes extracted from LLVM IR parameters, returns, or metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PtrAttrs {
+    pub noalias: bool,
+    pub readonly: bool,
+    pub writeonly: bool,
+    pub nocapture: bool,
+    pub owned: bool,
+    pub moves: bool,
+    pub frees: bool,
+    pub allocs: bool,
+    pub shared: bool,
+    pub mutable: bool,
+    pub unsafe_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Global {
+    pub name: String,
+    pub is_constant: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub is_ptr: bool,
+    pub attrs: PtrAttrs,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDecl {
+    pub name: String,
+    pub ret_is_ptr: bool,
+    pub ret_attrs: PtrAttrs,
+    pub params: Vec<Param>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArg {
+    pub value: String,
+    pub is_ptr: bool,
+    pub attrs: PtrAttrs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstKind {
+    Alloca {
+        ty: String,
+    },
+    Load {
+        ptr: String,
+        loads_ptr: bool,
+    },
+    Store {
+        val: String,
+        val_is_ptr: bool,
+        ptr: String,
+    },
+    GetElementPtr {
+        base: String,
+        indices: Vec<String>,
+    },
+    BitCast {
+        src: String,
+        src_is_ptr: bool,
+        dst_is_ptr: bool,
+    },
+    IntToPtr {
+        src: String,
+    },
+    PtrToInt {
+        src: String,
+    },
+    Select {
+        cond: String,
+        true_val: String,
+        false_val: String,
+        is_ptr: bool,
+    },
+    Phi {
+        is_ptr: bool,
+        incoming: Vec<(String, String)>, // (value, block_label)
+    },
+    Call {
+        callee: String,
+        is_asm: bool,
+        ret_is_ptr: bool,
+        ret_attrs: PtrAttrs,
+        args: Vec<CallArg>,
+        attrs: PtrAttrs,
+    },
+    Ret {
+        val: Option<String>,
+        is_ptr: bool,
+    },
+    Br {
+        targets: Vec<String>,
+        cond: Option<String>,
+    },
+    Switch {
+        val: String,
+        targets: Vec<String>,
+    },
+    Unreachable,
+    Other {
+        opcode: String,
+        operands: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instruction {
+    pub id: usize,
+    pub result: Option<String>,
+    pub kind: InstKind,
+    pub meta: PtrAttrs,
+    pub span: Span,
+}
+
+impl Instruction {
+    /// All SSA register names (`%...`) read by this instruction.
+    pub fn used_values(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut push_reg = |s: &str| {
+            if s.starts_with('%') {
+                out.push(s);
+            }
+        };
+        match &self.kind {
+            InstKind::Alloca { .. } | InstKind::Unreachable => {}
+            InstKind::Load { ptr, .. } => push_reg(ptr),
+            InstKind::Store { val, ptr, .. } => {
+                push_reg(val);
+                push_reg(ptr);
+            }
+            InstKind::GetElementPtr { base, indices } => {
+                push_reg(base);
+                for idx in indices {
+                    push_reg(idx);
+                }
+            }
+            InstKind::BitCast { src, .. }
+            | InstKind::IntToPtr { src }
+            | InstKind::PtrToInt { src } => push_reg(src),
+            InstKind::Select {
+                cond,
+                true_val,
+                false_val,
+                ..
+            } => {
+                push_reg(cond);
+                push_reg(true_val);
+                push_reg(false_val);
+            }
+            InstKind::Phi { incoming, .. } => {
+                for (val, _) in incoming {
+                    push_reg(val);
+                }
+            }
+            InstKind::Call { callee, args, .. } => {
+                push_reg(callee);
+                for arg in args {
+                    push_reg(&arg.value);
+                }
+            }
+            InstKind::Ret { val, .. } => {
+                if let Some(v) = val {
+                    push_reg(v);
+                }
+            }
+            InstKind::Br { cond, .. } => {
+                if let Some(c) = cond {
+                    push_reg(c);
+                }
+            }
+            InstKind::Switch { val, .. } => push_reg(val),
+            InstKind::Other { operands, .. } => {
+                for op in operands {
+                    push_reg(op);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn successors(&self) -> Vec<&str> {
+        match &self.kind {
+            InstKind::Br { targets, .. } | InstKind::Switch { targets, .. } => {
+                targets.iter().map(|s| s.as_str()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicBlock {
+    pub label: String,
+    pub span: Span,
+    pub instructions: Vec<Instruction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub name: String,
+    pub ret_is_ptr: bool,
+    pub ret_attrs: PtrAttrs,
+    pub params: Vec<Param>,
+    pub fn_attrs: PtrAttrs,
+    pub blocks: Vec<BasicBlock>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Module {
+    pub globals: Vec<Global>,
+    pub decls: Vec<FunctionDecl>,
+    pub functions: Vec<Function>,
+}

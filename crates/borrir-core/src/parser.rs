@@ -1,0 +1,1096 @@
+//! Line-oriented textual LLVM IR parser tailored for opaque-pointer IR (LLVM 15-22)
+//! and `borrIR` ownership attributes/metadata.
+
+use crate::ast::{
+    BasicBlock, CallArg, Function, FunctionDecl, Global, InstKind, Instruction, Module, Param,
+    PtrAttrs, Span,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+    pub span: Span,
+}
+
+pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
+    let mut module = Module::default();
+    let mut errors = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let line_no = i + 1;
+        let code = strip_comment(raw).trim();
+        if code.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if code.starts_with('@') && code.contains('=') {
+            if let Some(global) = parse_global(code, line_no, raw) {
+                module.globals.push(global);
+            }
+            i += 1;
+            continue;
+        }
+
+        if code.starts_with("declare ") {
+            let mut full = code.to_string();
+            let start_line = line_no;
+            let start_raw = raw;
+            while !balanced_parens(&full) && i + 1 < lines.len() {
+                i += 1;
+                full.push(' ');
+                full.push_str(strip_comment(lines[i]).trim());
+            }
+            match parse_signature(&full, false, start_line, start_raw) {
+                Ok((decl, _)) => module.decls.push(decl),
+                Err(e) => errors.push(e),
+            }
+            i += 1;
+            continue;
+        }
+
+        if code.starts_with("define ") {
+            let mut header = code.to_string();
+            let start_line = line_no;
+            let start_raw = raw;
+            while !header.contains('{') && i + 1 < lines.len() {
+                i += 1;
+                header.push(' ');
+                header.push_str(strip_comment(lines[i]).trim());
+            }
+            let sig_part = header.split('{').next().unwrap_or(&header).trim();
+            let (decl, fn_attrs) = match parse_signature(sig_part, true, start_line, start_raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(e);
+                    i += 1;
+                    continue;
+                }
+            };
+
+            let mut blocks: Vec<BasicBlock> = Vec::new();
+            let mut current_block: Option<BasicBlock> = None;
+            let mut next_inst_id = 0usize;
+            i += 1;
+
+            let mut closed = false;
+            while i < lines.len() {
+                let braw = lines[i];
+                let bline = i + 1;
+                let bcode = strip_comment(braw).trim();
+
+                if bcode == "}" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                if bcode.is_empty() {
+                    i += 1;
+                    continue;
+                }
+
+                // Multi-line switch or call support: join continuation lines inside brackets/parens.
+                let mut stmt = bcode.to_string();
+                while (!balanced_parens(&stmt) || !balanced_brackets(&stmt)) && i + 1 < lines.len()
+                {
+                    i += 1;
+                    let next_c = strip_comment(lines[i]).trim();
+                    if next_c == "}" {
+                        break;
+                    }
+                    stmt.push(' ');
+                    stmt.push_str(next_c);
+                }
+
+                if let Some(label) = parse_block_label(&stmt) {
+                    if let Some(blk) = current_block.take() {
+                        blocks.push(blk);
+                    }
+                    current_block = Some(BasicBlock {
+                        label,
+                        span: Span::from_line(bline, braw),
+                        instructions: Vec::new(),
+                    });
+                    i += 1;
+                    continue;
+                }
+
+                if current_block.is_none() {
+                    current_block = Some(BasicBlock {
+                        label: "entry".to_string(),
+                        span: Span::from_line(bline, braw),
+                        instructions: Vec::new(),
+                    });
+                }
+
+                let inst = parse_instruction(&stmt, next_inst_id, bline, braw);
+                next_inst_id += 1;
+                if let Some(ref mut blk) = current_block {
+                    blk.instructions.push(inst);
+                }
+                i += 1;
+            }
+
+            if let Some(blk) = current_block {
+                blocks.push(blk);
+            }
+
+            if !closed {
+                errors.push(ParseError {
+                    message: format!("unterminated function definition `{}`", decl.name),
+                    span: decl.span.clone(),
+                });
+            }
+
+            module.functions.push(Function {
+                name: decl.name,
+                ret_is_ptr: decl.ret_is_ptr,
+                ret_attrs: decl.ret_attrs,
+                params: decl.params,
+                fn_attrs,
+                blocks,
+                span: decl.span,
+            });
+            continue;
+        }
+
+        i += 1;
+    }
+
+    if errors.is_empty() {
+        Ok(module)
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == ';' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn balanced_parens(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else {
+            match ch {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    depth <= 0
+}
+
+fn balanced_brackets(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else {
+            match ch {
+                '"' => in_str = true,
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    depth <= 0
+}
+
+fn parse_global(code: &str, line: usize, raw: &str) -> Option<Global> {
+    let (lhs, rhs) = code.split_once('=')?;
+    let name = lhs.trim().to_string();
+    if !name.starts_with('@') {
+        return None;
+    }
+    let is_constant = rhs.split_whitespace().any(|t| t == "constant");
+    Some(Global {
+        span: Span::subspan(line, raw, &name),
+        name,
+        is_constant,
+    })
+}
+
+fn parse_block_label(stmt: &str) -> Option<String> {
+    if stmt.ends_with(':') && !stmt.contains('=') && !stmt.contains(' ') {
+        let label = stmt.trim_end_matches(':').trim();
+        if !label.is_empty() {
+            return Some(label.to_string());
+        }
+    }
+    None
+}
+
+fn parse_signature(
+    sig: &str,
+    is_define: bool,
+    line: usize,
+    raw: &str,
+) -> Result<(FunctionDecl, PtrAttrs), ParseError> {
+    let at_idx = sig.find('@').ok_or_else(|| ParseError {
+        message: "expected function name starting with `@`".to_string(),
+        span: Span::from_line(line, raw),
+    })?;
+    let open_paren = sig[at_idx..].find('(').ok_or_else(|| ParseError {
+        message: "expected `(` after function name".to_string(),
+        span: Span::from_line(line, raw),
+    })? + at_idx;
+
+    let close_paren = find_matching_paren(sig, open_paren).ok_or_else(|| ParseError {
+        message: "unclosed `(` in function signature".to_string(),
+        span: Span::from_line(line, raw),
+    })?;
+
+    let prefix = sig[..at_idx].trim();
+    let name = sig[at_idx..open_paren].trim().to_string();
+    let params_str = &sig[open_paren + 1..close_paren];
+    let suffix = sig[close_paren + 1..].trim();
+
+    let (ret_is_ptr, mut ret_attrs) = parse_return_type(prefix);
+    let mut fn_attrs = parse_attrs_from_text(suffix);
+    if fn_attrs.allocs {
+        ret_attrs.allocs = true;
+        ret_attrs.owned = true;
+    }
+    if is_define && suffix.contains("!borrir.unsafe") {
+        fn_attrs.unsafe_ok = true;
+    }
+
+    let mut params = Vec::new();
+    let mut anon_idx = 0usize;
+    if !params_str.trim().is_empty() {
+        for part in split_top_level(params_str, ',') {
+            let p = part.trim();
+            if p.is_empty() || p == "..." {
+                continue;
+            }
+            let param = parse_param(p, &mut anon_idx, line, raw);
+            params.push(param);
+        }
+    }
+
+    Ok((
+        FunctionDecl {
+            span: Span::subspan(line, raw, &name),
+            name,
+            ret_is_ptr,
+            ret_attrs,
+            params,
+        },
+        fn_attrs,
+    ))
+}
+
+fn parse_return_type(prefix: &str) -> (bool, PtrAttrs) {
+    let attrs = parse_attrs_from_text(prefix);
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    let ret_is_ptr = tokens
+        .iter()
+        .any(|t| *t == "ptr" || t.ends_with('*') || t.starts_with("ptr("));
+    (ret_is_ptr, attrs)
+}
+
+fn parse_param(part: &str, anon_idx: &mut usize, line: usize, raw: &str) -> Param {
+    let attrs = parse_attrs_from_text(part);
+    let tokens = tokenize_preserving_quotes(part);
+    let mut name = None;
+    for tok in tokens.iter().rev() {
+        if tok.starts_with('%') {
+            name = Some(tok.clone());
+            break;
+        }
+    }
+    let name = name.unwrap_or_else(|| {
+        let n = format!("%{}", *anon_idx);
+        *anon_idx += 1;
+        n
+    });
+    let is_ptr = tokens
+        .iter()
+        .any(|t| t == "ptr" || t.ends_with('*') || t.starts_with("ptr("));
+    Param {
+        span: Span::subspan(line, raw, &name),
+        name,
+        is_ptr,
+        attrs,
+    }
+}
+
+fn parse_attrs_from_text(text: &str) -> PtrAttrs {
+    let mut attrs = PtrAttrs::default();
+    let tokens = tokenize_preserving_quotes(text);
+    for tok in &tokens {
+        match tok.as_str() {
+            "noalias" => attrs.noalias = true,
+            "readonly" | "readnone" => attrs.readonly = true,
+            "writeonly" => attrs.writeonly = true,
+            "nocapture" | "captures(none)" => attrs.nocapture = true,
+            "\"borrir.own\"" | "!borrir.own" => attrs.owned = true,
+            "\"borrir.move\"" | "!borrir.move" => attrs.moves = true,
+            "\"borrir.free\"" | "!borrir.free" => attrs.frees = true,
+            "\"borrir.alloc\"" | "!borrir.alloc" => {
+                attrs.allocs = true;
+                attrs.owned = true;
+            }
+            "\"borrir.ref\"" | "!borrir.ref" => {
+                attrs.shared = true;
+                attrs.readonly = true;
+            }
+            "\"borrir.mut\"" | "!borrir.mut" => attrs.mutable = true,
+            "\"borrir.unsafe\"" | "!borrir.unsafe" => attrs.unsafe_ok = true,
+            _ => {
+                if tok.starts_with("captures(") && tok.contains("none") {
+                    attrs.nocapture = true;
+                }
+            }
+        }
+    }
+    attrs
+}
+
+fn parse_instruction(stmt: &str, id: usize, line: usize, raw: &str) -> Instruction {
+    let meta = parse_trailing_metadata(stmt);
+    let clean = strip_trailing_metadata(stmt);
+
+    let (result, rhs) = split_assignment(clean);
+    let rhs = rhs.trim();
+    let span = Span::from_line(line, raw);
+
+    let kind = if let Some(rest) = rhs.strip_prefix("alloca") {
+        let ty = rest.split(',').next().unwrap_or("").trim().to_string();
+        InstKind::Alloca { ty }
+    } else if rhs.starts_with("load ") {
+        parse_load(rhs)
+    } else if rhs.starts_with("store ") {
+        parse_store(rhs)
+    } else if rhs.starts_with("getelementptr ") {
+        parse_gep(rhs)
+    } else if rhs.starts_with("bitcast ") || rhs.starts_with("addrspacecast ") {
+        parse_cast(rhs)
+    } else if rhs.starts_with("inttoptr ") {
+        InstKind::IntToPtr {
+            src: extract_cast_src(rhs),
+        }
+    } else if rhs.starts_with("ptrtoint ") {
+        InstKind::PtrToInt {
+            src: extract_cast_src(rhs),
+        }
+    } else if rhs.starts_with("select ") {
+        parse_select(rhs)
+    } else if rhs.starts_with("phi ") {
+        parse_phi(rhs)
+    } else if is_call_stmt(rhs) {
+        parse_call(rhs, &meta)
+    } else if rhs.starts_with("ret ") || rhs == "ret" {
+        parse_ret(rhs)
+    } else if rhs.starts_with("br ") {
+        parse_br(rhs)
+    } else if rhs.starts_with("switch ") {
+        parse_switch(rhs)
+    } else if rhs == "unreachable" {
+        InstKind::Unreachable
+    } else {
+        let opcode = rhs.split_whitespace().next().unwrap_or("").to_string();
+        let operands = extract_all_regs(rhs);
+        InstKind::Other { opcode, operands }
+    };
+
+    Instruction {
+        id,
+        result,
+        kind,
+        meta,
+        span,
+    }
+}
+
+fn parse_trailing_metadata(stmt: &str) -> PtrAttrs {
+    let mut attrs = PtrAttrs::default();
+    if stmt.contains("!borrir.own") {
+        attrs.owned = true;
+    }
+    if stmt.contains("!borrir.move") {
+        attrs.moves = true;
+    }
+    if stmt.contains("!borrir.free") {
+        attrs.frees = true;
+    }
+    if stmt.contains("!borrir.alloc") {
+        attrs.allocs = true;
+        attrs.owned = true;
+    }
+    if stmt.contains("!borrir.ref") {
+        attrs.shared = true;
+        attrs.readonly = true;
+    }
+    if stmt.contains("!borrir.mut") {
+        attrs.mutable = true;
+    }
+    if stmt.contains("!borrir.unsafe") {
+        attrs.unsafe_ok = true;
+    }
+    attrs
+}
+
+fn strip_trailing_metadata(stmt: &str) -> &str {
+    // Strip `, !foo !0` style trailing instruction metadata without disturbing inline asm strings.
+    let mut in_str = false;
+    let mut esc = false;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let bytes = stmt.as_bytes();
+    for (idx, ch) in stmt.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '[' => bracket += 1,
+            ']' => bracket -= 1,
+            ',' if paren == 0 && bracket == 0 => {
+                let after = stmt[idx + 1..].trim_start();
+                if after.starts_with('!') {
+                    return stmt[..idx].trim_end();
+                }
+            }
+            _ => {}
+        }
+        let _ = bytes;
+    }
+    stmt
+}
+
+fn split_assignment(s: &str) -> (Option<String>, &str) {
+    if !s.starts_with('%') {
+        return (None, s);
+    }
+    if let Some(eq) = s.find('=') {
+        let lhs = s[..eq].trim();
+        if lhs.starts_with('%') && !lhs.contains(' ') {
+            return (Some(lhs.to_string()), s[eq + 1..].trim());
+        }
+    }
+    (None, s)
+}
+
+fn parse_load(rhs: &str) -> InstKind {
+    // load [atomic] [volatile] <ty>, ptr <pointer>[, align N]
+    let parts = split_top_level(rhs, ',');
+    let loads_ptr = parts
+        .first()
+        .map(|p| {
+            let toks: Vec<&str> = p.split_whitespace().collect();
+            toks.last()
+                .map(|t| *t == "ptr" || t.ends_with('*'))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let ptr = parts
+        .get(1)
+        .and_then(|p| extract_operand_value(p))
+        .unwrap_or_default();
+    InstKind::Load { ptr, loads_ptr }
+}
+
+fn parse_store(rhs: &str) -> InstKind {
+    // store [atomic] [volatile] <ty> <val>, ptr <pointer>[, align N]
+    let parts = split_top_level(rhs, ',');
+    let first = parts.first().map(|s| s.as_str()).unwrap_or("");
+    let first_toks: Vec<&str> = first.split_whitespace().collect();
+    let val = first_toks.last().copied().unwrap_or("").to_string();
+    let val_is_ptr = first_toks
+        .iter()
+        .any(|t| *t == "ptr" || t.ends_with('*') || t.starts_with("ptr("));
+    let ptr = parts
+        .get(1)
+        .and_then(|p| extract_operand_value(p))
+        .unwrap_or_default();
+    InstKind::Store {
+        val,
+        val_is_ptr,
+        ptr,
+    }
+}
+
+fn parse_gep(rhs: &str) -> InstKind {
+    // getelementptr [inbounds] <ty>, ptr <base>, <idx_ty> <idx>, ...
+    let parts = split_top_level(rhs, ',');
+    let base = parts
+        .get(1)
+        .and_then(|p| extract_operand_value(p))
+        .unwrap_or_default();
+    let indices = parts
+        .iter()
+        .skip(2)
+        .filter_map(|p| extract_operand_value(p))
+        .collect();
+    InstKind::GetElementPtr { base, indices }
+}
+
+fn parse_cast(rhs: &str) -> InstKind {
+    // bitcast <ty1> <val> to <ty2>
+    let (left, right) = rhs.split_once(" to ").unwrap_or((rhs, ""));
+    let left_toks: Vec<&str> = left.split_whitespace().collect();
+    let src = left_toks.last().copied().unwrap_or("").to_string();
+    let src_is_ptr = left_toks.iter().any(|t| *t == "ptr" || t.ends_with('*'));
+    let dst_is_ptr = right
+        .split_whitespace()
+        .any(|t| t == "ptr" || t.ends_with('*'));
+    InstKind::BitCast {
+        src,
+        src_is_ptr,
+        dst_is_ptr,
+    }
+}
+
+fn extract_cast_src(rhs: &str) -> String {
+    let (left, _) = rhs.split_once(" to ").unwrap_or((rhs, ""));
+    left.split_whitespace().last().unwrap_or("").to_string()
+}
+
+fn parse_select(rhs: &str) -> InstKind {
+    // select i1 <cond>, <ty> <v1>, <ty> <v2>
+    let parts = split_top_level(rhs, ',');
+    let cond = parts
+        .first()
+        .and_then(|p| extract_operand_value(p))
+        .unwrap_or_default();
+    let tpart = parts.get(1).map(|s| s.as_str()).unwrap_or("");
+    let fpart = parts.get(2).map(|s| s.as_str()).unwrap_or("");
+    let is_ptr = tpart
+        .split_whitespace()
+        .any(|t| t == "ptr" || t.ends_with('*'));
+    let true_val = extract_operand_value(tpart).unwrap_or_default();
+    let false_val = extract_operand_value(fpart).unwrap_or_default();
+    InstKind::Select {
+        cond,
+        true_val,
+        false_val,
+        is_ptr,
+    }
+}
+
+fn parse_phi(rhs: &str) -> InstKind {
+    // phi <ty> [ <val1>, %bb1 ], [ <val2>, %bb2 ]
+    let before_bracket = rhs.split('[').next().unwrap_or("");
+    let is_ptr = before_bracket
+        .split_whitespace()
+        .any(|t| t == "ptr" || t.ends_with('*'));
+    let mut incoming = Vec::new();
+    let mut rest = rhs;
+    while let Some(open) = rest.find('[') {
+        rest = &rest[open + 1..];
+        if let Some(close) = rest.find(']') {
+            let inner = &rest[..close];
+            let pair = split_top_level(inner, ',');
+            if pair.len() >= 2 {
+                let val = pair[0].trim().to_string();
+                let lbl = pair[1].trim().trim_start_matches('%').to_string();
+                incoming.push((val, lbl));
+            }
+            rest = &rest[close + 1..];
+        } else {
+            break;
+        }
+    }
+    InstKind::Phi { is_ptr, incoming }
+}
+
+fn is_call_stmt(rhs: &str) -> bool {
+    rhs.starts_with("call ")
+        || rhs.starts_with("tail call ")
+        || rhs.starts_with("musttail call ")
+        || rhs.starts_with("notail call ")
+        || rhs.starts_with("invoke ")
+}
+
+fn parse_call(rhs: &str, meta: &PtrAttrs) -> InstKind {
+    // Check for inline assembly: `call <ret> asm [sideeffect] "..." , "..." (<args>)`
+    let is_asm = rhs.contains(" asm ");
+    if is_asm {
+        // Find the last balanced `(...)` which holds the asm operand list.
+        let (args, ret_is_ptr) = parse_asm_call(rhs);
+        return InstKind::Call {
+            callee: "asm".to_string(),
+            is_asm: true,
+            ret_is_ptr,
+            ret_attrs: PtrAttrs::default(),
+            args,
+            attrs: meta.clone(),
+        };
+    }
+
+    // Locate callee (`@name` or `%fn`) before the argument list `(...)`.
+    // Note that function types like `void (ptr)` can appear before `@name`.
+    let (callee, args_str, prefix, suffix) = split_call_parts(rhs);
+    let (ret_is_ptr, ret_attrs) = parse_return_type(prefix);
+    let mut attrs = parse_attrs_from_text(suffix);
+    if meta.moves {
+        attrs.moves = true;
+    }
+    if meta.frees {
+        attrs.frees = true;
+    }
+    if meta.allocs {
+        attrs.allocs = true;
+        attrs.owned = true;
+    }
+    if meta.owned {
+        attrs.owned = true;
+    }
+    if meta.unsafe_ok {
+        attrs.unsafe_ok = true;
+    }
+
+    let mut args = Vec::new();
+    if !args_str.trim().is_empty() {
+        for part in split_top_level(args_str, ',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let arg_attrs = parse_attrs_from_text(p);
+            let toks = tokenize_preserving_quotes(p);
+            let is_ptr = toks
+                .iter()
+                .any(|t| t == "ptr" || t.ends_with('*') || t.starts_with("ptr("));
+            let value = extract_operand_value(p).unwrap_or_default();
+            args.push(CallArg {
+                value,
+                is_ptr,
+                attrs: arg_attrs,
+            });
+        }
+    }
+
+    InstKind::Call {
+        callee,
+        is_asm: false,
+        ret_is_ptr,
+        ret_attrs,
+        args,
+        attrs,
+    }
+}
+
+fn parse_asm_call(rhs: &str) -> (Vec<CallArg>, bool) {
+    let before_asm = rhs.split(" asm ").next().unwrap_or("");
+    let ret_is_ptr = before_asm
+        .split_whitespace()
+        .any(|t| t == "ptr" || t.ends_with('*'));
+    // Find the last '(' outside quotes
+    let mut last_open = None;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in rhs.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == '(' {
+            last_open = Some(idx);
+        }
+    }
+    let mut args = Vec::new();
+    if let Some(open) = last_open
+        && let Some(close) = find_matching_paren(rhs, open)
+    {
+        let inner = &rhs[open + 1..close];
+        for part in split_top_level(inner, ',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let attrs = parse_attrs_from_text(p);
+            let toks = tokenize_preserving_quotes(p);
+            let is_ptr = toks.iter().any(|t| t == "ptr" || t.ends_with('*'));
+            let value = extract_operand_value(p).unwrap_or_default();
+            args.push(CallArg {
+                value,
+                is_ptr,
+                attrs,
+            });
+        }
+    }
+    (args, ret_is_ptr)
+}
+
+fn split_call_parts(rhs: &str) -> (String, &str, &str, &str) {
+    // Find `@ident(` or `%ident(` outside quotes.
+    let bytes = rhs.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut paren = 0i32;
+    let mut callee_start = None;
+    let mut open_paren = None;
+
+    for (idx, ch) in rhs.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' => {
+                if paren == 0 && callee_start.is_some() {
+                    open_paren = Some(idx);
+                    break;
+                }
+                paren += 1;
+            }
+            ')' => paren -= 1,
+            '@' | '%' if paren == 0 => {
+                // Verify this is preceded by whitespace (start of callee token)
+                if idx == 0 || bytes[idx - 1].is_ascii_whitespace() {
+                    callee_start = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(cs), Some(op)) = (callee_start, open_paren)
+        && let Some(cp) = find_matching_paren(rhs, op)
+    {
+        let prefix = rhs[..cs].trim();
+        let callee = rhs[cs..op].trim().to_string();
+        let args = &rhs[op + 1..cp];
+        let suffix = rhs[cp + 1..].trim();
+        return (callee, args, prefix, suffix);
+    }
+
+    (String::new(), "", rhs, "")
+}
+
+fn parse_ret(rhs: &str) -> InstKind {
+    let rest = rhs.strip_prefix("ret").unwrap_or("").trim();
+    if rest.is_empty() || rest == "void" {
+        return InstKind::Ret {
+            val: None,
+            is_ptr: false,
+        };
+    }
+    let toks = tokenize_preserving_quotes(rest);
+    let is_ptr = toks.iter().any(|t| t == "ptr" || t.ends_with('*'));
+    let val = extract_operand_value(rest);
+    InstKind::Ret { val, is_ptr }
+}
+
+fn parse_br(rhs: &str) -> InstKind {
+    let parts = split_top_level(rhs, ',');
+    let mut targets = Vec::new();
+    let mut cond = None;
+    for part in parts {
+        let p = part.trim();
+        if let Some(lbl_idx) = p.find("label ") {
+            let lbl = p[lbl_idx + 6..]
+                .trim()
+                .trim_start_matches('%')
+                .to_string();
+            targets.push(lbl);
+        } else if p.contains("i1 ") {
+            cond = extract_operand_value(p);
+        }
+    }
+    InstKind::Br { targets, cond }
+}
+
+fn parse_switch(rhs: &str) -> InstKind {
+    let parts = split_top_level(rhs, ',');
+    let val = parts
+        .first()
+        .and_then(|p| extract_operand_value(p))
+        .unwrap_or_default();
+    let mut targets = Vec::new();
+    let mut rest = rhs;
+    while let Some(idx) = rest.find("label ") {
+        rest = &rest[idx + 6..];
+        let tok: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ']')
+            .collect();
+        let lbl = tok.trim_start_matches('%').to_string();
+        if !lbl.is_empty() {
+            targets.push(lbl);
+        }
+    }
+    InstKind::Switch { val, targets }
+}
+
+fn extract_operand_value(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Handle `getelementptr (...)` inline constant expressions gently
+    if let Some(pos) = trimmed.rfind('%') {
+        let tail = &trimmed[pos..];
+        let tok: String = tail
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')' && *c != ']')
+            .collect();
+        if tok.len() > 1 {
+            return Some(tok);
+        }
+    }
+    if let Some(pos) = trimmed.rfind('@') {
+        let tail = &trimmed[pos..];
+        let tok: String = tail
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')' && *c != ']')
+            .collect();
+        if tok.len() > 1 {
+            return Some(tok);
+        }
+    }
+    trimmed.split_whitespace().last().map(|t| t.to_string())
+}
+
+fn extract_all_regs(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if ch == '%' {
+            let mut end = byte_idx + 1;
+            let mut j = i + 1;
+            while j < chars.len() {
+                let (b, c) = chars[j];
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '$') {
+                    end = b + c.len_utf8();
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > byte_idx + 1 {
+                out.push(s[byte_idx..end].to_string());
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in s[open_idx..].char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_idx + idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+
+    for ch in s.chars() {
+        if in_str {
+            cur.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                cur.push(ch);
+            }
+            '(' => {
+                paren += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren -= 1;
+                cur.push(ch);
+            }
+            '[' => {
+                bracket += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket -= 1;
+                cur.push(ch);
+            }
+            '{' => {
+                brace += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                brace -= 1;
+                cur.push(ch);
+            }
+            c if c == sep && paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push(cur);
+                cur = String::new();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn tokenize_preserving_quotes(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut paren = 0i32;
+
+    for ch in s.chars() {
+        if in_str {
+            cur.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                cur.push(ch);
+            }
+            '(' => {
+                paren += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && paren == 0 => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
