@@ -1,0 +1,9 @@
+[package]
+name = "prime-sieve"
+version = "0.1.0"
+kind = "bin"
+entry = "src/main.ll"
+description = "Sieve of Eratosthenes up to 10,000,000 in pure borrow-checked LLVM IR (zero libc)"
+
+[dependencies]
+libir = { builtin = true }

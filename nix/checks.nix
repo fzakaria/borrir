@@ -134,6 +134,10 @@ in
     echo "$out_hash"
     echo "$out_hash" | grep -q 'fnv1a("vibe-coded-in-ir") = 08ce89a27d984c1f'
 
+    out_sieve=$(borrir run examples/prime-sieve)
+    echo "$out_sieve"
+    echo "$out_sieve" | grep -q 'primes <= 10000000 = 664579'
+
     borrir pkg pack packages/ir-hash
     borrir pkg verify packages/ir-hash/dist/ir-hash-0.1.0.bc
 
