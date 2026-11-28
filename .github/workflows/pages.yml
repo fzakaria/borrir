@@ -25,13 +25,13 @@ concurrency:
   group: pages
   cancel-in-progress: true
 
+# Two jobs, matching GitHub's Pages template: deploy-pages queries the artifact
+# API right after upload, and a job boundary avoids the eventual-consistency
+# "Found 0 artifact(s)" race.
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -39,6 +39,7 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+            accept-flake-config = true
 
       - name: Build the site
         run: |
@@ -52,5 +53,13 @@ jobs:
         with:
           path: _site
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
