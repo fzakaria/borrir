@@ -137,6 +137,8 @@ pub enum InstKind {
         ret_attrs: PtrAttrs,
         args: Vec<CallArg>,
         attrs: PtrAttrs,
+        /// Outgoing labels of an `invoke` (normal + unwind); empty for a plain `call`.
+        edges: Vec<String>,
     },
     Ret {
         val: Option<String>,
@@ -235,9 +237,9 @@ impl Instruction {
 
     pub fn successors(&self) -> Vec<&str> {
         match &self.kind {
-            InstKind::Br { targets, .. } | InstKind::Switch { targets, .. } => {
-                targets.iter().map(|s| s.as_str()).collect()
-            }
+            InstKind::Br { targets, .. }
+            | InstKind::Switch { targets, .. }
+            | InstKind::Call { edges: targets, .. } => targets.iter().map(|s| s.as_str()).collect(),
             _ => Vec::new(),
         }
     }
@@ -264,6 +266,7 @@ impl Instruction {
                     targets.iter().map(|t| (t.as_str(), None)).collect()
                 }
             }
+            InstKind::Call { edges, .. } => edges.iter().map(|t| (t.as_str(), None)).collect(),
             _ => Vec::new(),
         }
     }
@@ -279,6 +282,9 @@ impl Instruction {
             InstKind::Ret { val: Some(v), .. } => Some(format!("ret {v}")),
             InstKind::Ret { val: None, .. } => Some("ret void".to_string()),
             InstKind::Unreachable => Some("unreachable".to_string()),
+            InstKind::Call { callee, edges, .. } if !edges.is_empty() => {
+                Some(format!("invoke {callee}"))
+            }
             _ => None,
         }
     }

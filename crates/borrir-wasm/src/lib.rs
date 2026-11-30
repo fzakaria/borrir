@@ -19,6 +19,9 @@ pub extern "C" fn borrir_alloc(len: usize) -> *mut u8 {
     unsafe { alloc(layout) }
 }
 
+// The `wasm32` host owns these raw pointers; the C ABI cannot express lifetimes, so the
+// dereference contract is documented in the SAFETY comments instead of the type system.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn borrir_dealloc(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
@@ -32,6 +35,7 @@ pub extern "C" fn borrir_dealloc(ptr: *mut u8, len: usize) {
 /// Borrow-checks UTF-8 LLVM IR source at `(src_ptr, src_len)` and returns a packed
 /// `u64` containing `(result_ptr << 32) | result_len` pointing to a UTF-8 JSON buffer.
 /// Caller frees the result buffer with `borrir_dealloc(result_ptr, result_len)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn borrir_check_json(src_ptr: *const u8, src_len: usize, strict: u32) -> u64 {
     let input = if src_ptr.is_null() || src_len == 0 {
