@@ -418,8 +418,6 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
         match tok.as_str() {
             "noalias" => attrs.noalias = true,
             "readonly" | "readnone" => attrs.readonly = true,
-            "writeonly" => attrs.writeonly = true,
-            "nocapture" | "captures(none)" => attrs.nocapture = true,
             "\"borrir.own\"" | "!borrir.own" => attrs.owned = true,
             "\"borrir.move\"" | "!borrir.move" => attrs.moves = true,
             "\"borrir.free\"" | "!borrir.free" => attrs.frees = true,
@@ -433,11 +431,9 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
             }
             "\"borrir.mut\"" | "!borrir.mut" => attrs.mutable = true,
             "\"borrir.unsafe\"" | "!borrir.unsafe" => attrs.unsafe_ok = true,
-            _ => {
-                if tok.starts_with("captures(") && tok.contains("none") {
-                    attrs.nocapture = true;
-                }
-            }
+            // Any other LLVM attribute or metadata reference (`writeonly`, `nocapture`,
+            // `noundef`, `captures(none)`, `!dbg` ...) needs no rule and is ignored.
+            _ => {}
         }
     }
     attrs
@@ -449,8 +445,8 @@ fn parse_instruction(
     line: usize,
     raw: &str,
 ) -> Result<Instruction, ParseError> {
-    let meta = parse_trailing_metadata(stmt);
-    let clean = strip_trailing_metadata(stmt);
+    let (clean, meta_text) = strip_trailing_metadata(stmt);
+    let meta = parse_attrs_from_text(meta_text);
 
     let (result, rhs) = split_assignment(clean);
     let rhs = rhs.trim();
@@ -596,41 +592,16 @@ fn is_valid_llvm_opcode(op: &str) -> bool {
     )
 }
 
-fn parse_trailing_metadata(stmt: &str) -> PtrAttrs {
-    let mut attrs = PtrAttrs::default();
-    if stmt.contains("!borrir.own") {
-        attrs.owned = true;
-    }
-    if stmt.contains("!borrir.move") {
-        attrs.moves = true;
-    }
-    if stmt.contains("!borrir.free") {
-        attrs.frees = true;
-    }
-    if stmt.contains("!borrir.alloc") {
-        attrs.allocs = true;
-        attrs.owned = true;
-    }
-    if stmt.contains("!borrir.ref") {
-        attrs.shared = true;
-        attrs.readonly = true;
-    }
-    if stmt.contains("!borrir.mut") {
-        attrs.mutable = true;
-    }
-    if stmt.contains("!borrir.unsafe") {
-        attrs.unsafe_ok = true;
-    }
-    attrs
-}
-
-fn strip_trailing_metadata(stmt: &str) -> &str {
-    // Strip `, !foo !0` style trailing instruction metadata without disturbing inline asm strings.
+/// Split trailing instruction metadata off an instruction: `call void @f(ptr %p), !borrir.move !0`
+/// becomes `("call void @f(ptr %p)", "!borrir.move !0")`. The tail is the text the attribute
+/// vocabulary is read from, so instruction metadata and argument attributes are parsed by one
+/// function instead of two.
+fn strip_trailing_metadata(stmt: &str) -> (&str, &str) {
+    // Ignore commas inside inline asm strings, call parentheses, and `switch`/`phi` brackets.
     let mut in_str = false;
     let mut esc = false;
     let mut paren = 0i32;
     let mut bracket = 0i32;
-    let bytes = stmt.as_bytes();
     for (idx, ch) in stmt.char_indices() {
         if in_str {
             if esc {
@@ -651,14 +622,14 @@ fn strip_trailing_metadata(stmt: &str) -> &str {
             ',' if paren == 0 && bracket == 0 => {
                 let after = stmt[idx + 1..].trim_start();
                 if after.starts_with('!') {
-                    return stmt[..idx].trim_end();
+                    let tail = stmt.len() - after.len();
+                    return (stmt[..idx].trim_end(), &stmt[tail..]);
                 }
             }
             _ => {}
         }
-        let _ = bytes;
     }
-    stmt
+    (stmt, "")
 }
 
 fn split_assignment(s: &str) -> (Option<String>, &str) {

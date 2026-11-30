@@ -45,12 +45,15 @@ impl Span {
 }
 
 /// Ownership / aliasing attributes extracted from LLVM IR parameters, returns, or metadata.
+///
+/// LLVM attributes this checker has no rule for (`writeonly`, `nocapture`, `noundef`, `align`,
+/// ...) are recognized as tokens and ignored, so they are not carried here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PtrAttrs {
+    /// Marks an allocator only on a *return* type (`noalias ptr`). On parameters and call
+    /// arguments it is accepted and ignored — a mutable borrow is already the default there.
     pub noalias: bool,
     pub readonly: bool,
-    pub writeonly: bool,
-    pub nocapture: bool,
     pub owned: bool,
     pub moves: bool,
     pub frees: bool,
@@ -233,15 +236,6 @@ impl Instruction {
             }
         }
         out
-    }
-
-    pub fn successors(&self) -> Vec<&str> {
-        match &self.kind {
-            InstKind::Br { targets, .. }
-            | InstKind::Switch { targets, .. }
-            | InstKind::Call { edges: targets, .. } => targets.iter().map(|s| s.as_str()).collect(),
-            _ => Vec::new(),
-        }
     }
 
     pub fn labeled_successors(&self) -> Vec<(&str, Option<String>)> {
