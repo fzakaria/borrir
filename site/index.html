@@ -176,8 +176,9 @@
               <td><code>E0005</code></td>
               <td>Dangling stack escape</td>
               <td>
-                Returning a local <code>alloca</code> pointer or storing it into an out-parameter,
-                heap block, or global.
+                Returning a local <code>alloca</code> pointer, or storing it into memory this frame
+                does not own: an out-parameter, a heap block, a global, or memory of unknown
+                provenance.
               </td>
             </tr>
             <tr>
@@ -193,7 +194,8 @@
               <td>Owned allocation leak</td>
               <td>
                 Returning from a function while a heap allocation from <code>@libir_alloc</code> /
-                <code>noalias</code> allocator is unconsumed.
+                <code>noalias</code> allocator is unconsumed — neither freed, returned, nor stored
+                into memory that outlives the frame.
               </td>
             </tr>
             <tr>
@@ -226,7 +228,10 @@
           <tbody>
             <tr>
               <td><code>noalias ptr</code> (return)</td>
-              <td>Produces an owned heap root that must be freed or returned on every path.</td>
+              <td>
+                Marks an allocator: the value is an owned heap root that must be freed or returned
+                on every path. On a parameter, <code>noalias</code> is accepted and ignored.
+              </td>
             </tr>
             <tr>
               <td><code>ptr readonly</code></td>
@@ -236,10 +241,10 @@
               </td>
             </tr>
             <tr>
-              <td><code>ptr noalias</code> (param)</td>
+              <td><code>ptr</code> (param, no ownership attributes)</td>
               <td>
-                Exclusive mutable borrow (<code>&amp;mut T</code>); overlapping roots rejected
-                (<code>E0003</code>).
+                Exclusive mutable borrow (<code>&amp;mut T</code>); the callee may write through it,
+                and overlapping roots are rejected (<code>E0003</code>).
               </td>
             </tr>
             <tr>

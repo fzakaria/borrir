@@ -1,4 +1,5 @@
-; E0003: mutable aliasing violation (two noalias pointers to same stack root).
+; E0003 x2 + E0006: two mutable borrows of the same stack root — rejected where the second is
+; created, again inside the call, and E0006 when using one while the other is still live.
 declare void @swap(ptr noalias, ptr noalias)
 
 define void @mutable_alias() {
