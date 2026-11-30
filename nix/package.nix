@@ -36,6 +36,7 @@ pkgs.rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkgs.makeWrapper ];
 
   postFixup = ''
+
     wrapProgram $out/bin/borrir \
       --prefix PATH : ${
         lib.makeBinPath [

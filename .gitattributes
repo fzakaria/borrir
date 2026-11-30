@@ -1,0 +1,4 @@
+# Normalise line endings in the index and in every checkout. The nix derivations embed shell
+# and python inside `` strings and the formatter emits LF, so a CRLF worktree breaks
+# `nix build` locally (the script line becomes `$'\r'`) and makes the formatting gate dirty.
+* text=auto eol=lf

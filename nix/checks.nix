@@ -16,6 +16,7 @@ in
 
   # Verify libir, ir-hash, and every intentional bug example.
   borrow-checks = pkgs.runCommand "borrir-borrow-checks" { nativeBuildInputs = [ borrir ]; } ''
+
     borrir check ${../libir} ${../packages/ir-hash/src/hash.ll}
 
     check_bug() {
@@ -44,11 +45,23 @@ in
     check_bug ${../examples/bugs/switch-handler.ll} E0001
     check_bug ${../examples/bugs/switch-handler.ll} E0007
 
+    # The other half of the contract: real clang output must stay clean. These fixtures are
+    # what false positives look like in practice (phantom leaks for pointers returned through a
+    # stack slot, phantom aliasing for pointer copies through phis), so a regression here is as
+    # much a bug as a missed error above.
+    clean_out=$(borrir check --no-color ${../examples/regressions}/*.ll 2>&1) || {
+      echo "$clean_out"
+      echo "FAIL: examples/regressions must check cleanly"
+      exit 1
+    }
+    echo "$clean_out"
+
     touch $out
   '';
 
   # Drive the real compiled WebAssembly module from Node to verify the browser engine.
   wasm-check = pkgs.runCommand "borrir-wasm-check" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+
     node --input-type=module - <<'EOF'
     import fs from "node:fs";
 
@@ -96,6 +109,7 @@ in
         ];
       }
       ''
+
         test -f ${site}/index.html
         test -f ${site}/style.css
         test -f ${site}/js.*/app.js
@@ -122,6 +136,7 @@ in
 // lib.optionalAttrs (system == "x86_64-linux") {
   # Build, run, and verify real zero-libc x86_64 static ELF binaries + .bc packaging!
   e2e-x86_64 = pkgs.runCommand "borrir-e2e-x86_64" { nativeBuildInputs = [ borrir ]; } ''
+
     cp -r ${self} tree
     chmod -R u+w tree
     cd tree
