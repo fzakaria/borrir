@@ -92,8 +92,9 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                     continue;
                 }
 
-                // Multi-line switch, call, or inline asm support: join continuation lines
-                // inside brackets/parens or after a trailing comma.
+                // Multi-line switch, call, invoke, or inline asm support: join continuation lines
+                // inside brackets/parens, after a trailing comma, or an `invoke` still missing its
+                // `to label ... unwind label ...` tail, plus `landingpad` clause lines.
                 let mut stmt = bcode.to_string();
                 while (!balanced_parens(&stmt) || !balanced_brackets(&stmt) || stmt.ends_with(','))
                     && i + 1 < lines.len()
@@ -105,6 +106,31 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                     }
                     stmt.push(' ');
                     stmt.push_str(next_c);
+                }
+                while i + 1 < lines.len() {
+                    let next_c = strip_comment(lines[i + 1]).trim();
+                    if next_c == "}" {
+                        break;
+                    }
+                    // `landingpad` clause lines (`cleanup`, `catch ...`, `filter ...`) belong to
+                    // the previous statement — unless the line is a block label of that name.
+                    let is_clause = stmt.contains("landingpad")
+                        && parse_block_label(next_c).is_none()
+                        && (next_c.starts_with("cleanup")
+                            || next_c.starts_with("catch ")
+                            || next_c.starts_with("filter "));
+                    let needs_invoke_tail = {
+                        let rhs = split_assignment(&stmt).1.trim();
+                        rhs.starts_with("invoke ")
+                            && (!rhs.contains("to label") || !rhs.contains("unwind label"))
+                    };
+                    if is_clause || needs_invoke_tail {
+                        i += 1;
+                        stmt.push(' ');
+                        stmt.push_str(next_c);
+                    } else {
+                        break;
+                    }
                 }
 
                 if let Some(label) = parse_block_label(&stmt) {
@@ -392,8 +418,6 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
         match tok.as_str() {
             "noalias" => attrs.noalias = true,
             "readonly" | "readnone" => attrs.readonly = true,
-            "writeonly" => attrs.writeonly = true,
-            "nocapture" | "captures(none)" => attrs.nocapture = true,
             "\"borrir.own\"" | "!borrir.own" => attrs.owned = true,
             "\"borrir.move\"" | "!borrir.move" => attrs.moves = true,
             "\"borrir.free\"" | "!borrir.free" => attrs.frees = true,
@@ -407,11 +431,9 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
             }
             "\"borrir.mut\"" | "!borrir.mut" => attrs.mutable = true,
             "\"borrir.unsafe\"" | "!borrir.unsafe" => attrs.unsafe_ok = true,
-            _ => {
-                if tok.starts_with("captures(") && tok.contains("none") {
-                    attrs.nocapture = true;
-                }
-            }
+            // Any other LLVM attribute or metadata reference (`writeonly`, `nocapture`,
+            // `noundef`, `captures(none)`, `!dbg` ...) needs no rule and is ignored.
+            _ => {}
         }
     }
     attrs
@@ -423,8 +445,8 @@ fn parse_instruction(
     line: usize,
     raw: &str,
 ) -> Result<Instruction, ParseError> {
-    let meta = parse_trailing_metadata(stmt);
-    let clean = strip_trailing_metadata(stmt);
+    let (clean, meta_text) = strip_trailing_metadata(stmt);
+    let meta = parse_attrs_from_text(meta_text);
 
     let (result, rhs) = split_assignment(clean);
     let rhs = rhs.trim();
@@ -494,13 +516,14 @@ fn parse_instruction(
 }
 
 fn is_terminator(kind: &InstKind) -> bool {
-    matches!(
-        kind,
+    match kind {
         InstKind::Ret { .. }
-            | InstKind::Br { .. }
-            | InstKind::Switch { .. }
-            | InstKind::Unreachable
-    )
+        | InstKind::Br { .. }
+        | InstKind::Switch { .. }
+        | InstKind::Unreachable => true,
+        InstKind::Call { edges, .. } => !edges.is_empty(),
+        _ => false,
+    }
 }
 
 fn is_valid_top_level_directive(code: &str) -> bool {
@@ -569,41 +592,16 @@ fn is_valid_llvm_opcode(op: &str) -> bool {
     )
 }
 
-fn parse_trailing_metadata(stmt: &str) -> PtrAttrs {
-    let mut attrs = PtrAttrs::default();
-    if stmt.contains("!borrir.own") {
-        attrs.owned = true;
-    }
-    if stmt.contains("!borrir.move") {
-        attrs.moves = true;
-    }
-    if stmt.contains("!borrir.free") {
-        attrs.frees = true;
-    }
-    if stmt.contains("!borrir.alloc") {
-        attrs.allocs = true;
-        attrs.owned = true;
-    }
-    if stmt.contains("!borrir.ref") {
-        attrs.shared = true;
-        attrs.readonly = true;
-    }
-    if stmt.contains("!borrir.mut") {
-        attrs.mutable = true;
-    }
-    if stmt.contains("!borrir.unsafe") {
-        attrs.unsafe_ok = true;
-    }
-    attrs
-}
-
-fn strip_trailing_metadata(stmt: &str) -> &str {
-    // Strip `, !foo !0` style trailing instruction metadata without disturbing inline asm strings.
+/// Split trailing instruction metadata off an instruction: `call void @f(ptr %p), !borrir.move !0`
+/// becomes `("call void @f(ptr %p)", "!borrir.move !0")`. The tail is the text the attribute
+/// vocabulary is read from, so instruction metadata and argument attributes are parsed by one
+/// function instead of two.
+fn strip_trailing_metadata(stmt: &str) -> (&str, &str) {
+    // Ignore commas inside inline asm strings, call parentheses, and `switch`/`phi` brackets.
     let mut in_str = false;
     let mut esc = false;
     let mut paren = 0i32;
     let mut bracket = 0i32;
-    let bytes = stmt.as_bytes();
     for (idx, ch) in stmt.char_indices() {
         if in_str {
             if esc {
@@ -624,14 +622,14 @@ fn strip_trailing_metadata(stmt: &str) -> &str {
             ',' if paren == 0 && bracket == 0 => {
                 let after = stmt[idx + 1..].trim_start();
                 if after.starts_with('!') {
-                    return stmt[..idx].trim_end();
+                    let tail = stmt.len() - after.len();
+                    return (stmt[..idx].trim_end(), &stmt[tail..]);
                 }
             }
             _ => {}
         }
-        let _ = bytes;
     }
-    stmt
+    (stmt, "")
 }
 
 fn split_assignment(s: &str) -> (Option<String>, &str) {
@@ -791,6 +789,7 @@ fn parse_call(rhs: &str, meta: &PtrAttrs) -> InstKind {
             ret_attrs: PtrAttrs::default(),
             args,
             attrs: meta.clone(),
+            edges: Vec::new(),
         };
     }
 
@@ -844,7 +843,31 @@ fn parse_call(rhs: &str, meta: &PtrAttrs) -> InstKind {
         ret_attrs,
         args,
         attrs,
+        edges: if rhs.starts_with("invoke ") {
+            extract_invoke_targets(rhs)
+        } else {
+            Vec::new()
+        },
     }
+}
+
+/// Successor labels of `invoke ... to label %normal unwind label %lpad`.
+fn extract_invoke_targets(rhs: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["to label ", "unwind label "] {
+        if let Some(idx) = rhs.find(key) {
+            let lbl: String = rhs[idx + key.len()..]
+                .trim_start()
+                .trim_start_matches('%')
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ',')
+                .collect();
+            if !lbl.is_empty() {
+                out.push(lbl);
+            }
+        }
+    }
+    out
 }
 
 fn parse_asm_call(rhs: &str) -> (Vec<CallArg>, bool) {

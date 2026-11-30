@@ -1,5 +1,7 @@
 // Renders borrIR's Graphviz DOT output directly in the browser via @viz-js/viz (Graphviz WASM).
 
+import { esc } from "./text.js";
+
 let vizPromise = null;
 let renderSeq = 0;
 
@@ -89,6 +91,7 @@ export async function renderDotInto(container, dot) {
     container.replaceChildren(svg);
   } catch (err) {
     if (seq !== renderSeq) return;
-    container.innerHTML = `<p class="muted" style="font-size:13px">Graphviz render error: ${String(err.message || err)}</p>`;
+    // Graphviz errors quote the DOT they rejected, which contains IR text: escape it.
+    container.innerHTML = `<p class="muted" style="font-size:13px">Graphviz render error: ${esc(err.message || err)}</p>`;
   }
 }

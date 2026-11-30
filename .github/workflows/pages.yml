@@ -10,6 +10,8 @@ on:
       - site/**
       - crates/borrir-core/**
       - crates/borrir-wasm/**
+      - libir/**
+      - packages/**
       - nix/**
       - flake.nix
       - flake.lock

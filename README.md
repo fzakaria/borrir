@@ -69,9 +69,9 @@ error[E0001]: use of moved pointer `%buf` (root `%buf`)
 
 `borrir-core` parses each function into a control-flow graph, tracks pointer
 provenance through `alloca`, allocators (`noalias ptr` / `@libir_alloc`),
-`getelementptr`, `bitcast`, `phi`, and `select`, computes backward SSA liveness
-for Non-Lexical Lifetimes, and runs a forward fixed-point dataflow analysis over
-the CFG.
+`getelementptr`, `bitcast`, `phi`, `select`, and `load` through a
+single-assignment stack slot, computes backward SSA liveness for Non-Lexical
+Lifetimes, and runs a forward fixed-point dataflow analysis over the CFG.
 
 | Code    | Rule                         | Description                                                            |
 | ------- | ---------------------------- | ---------------------------------------------------------------------- |
@@ -123,6 +123,10 @@ entry = "src/main.ll"
 libir = { builtin = true }
 ir-hash = { path = "../../packages/ir-hash" }
 ```
+
+`borrir build` records each resolved dependency's SHA-256 in `borrir.lock` and fails
+if a dependency no longer matches it — a changed library, a new one, or one removed
+from the manifest. `--update-lock` accepts the new hashes and rewrites the file.
 
 Package a pure-IR library into a verified `.bc` artifact and check its SHA-256
 and ownership invariants later:

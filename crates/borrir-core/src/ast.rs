@@ -45,12 +45,15 @@ impl Span {
 }
 
 /// Ownership / aliasing attributes extracted from LLVM IR parameters, returns, or metadata.
+///
+/// LLVM attributes this checker has no rule for (`writeonly`, `nocapture`, `noundef`, `align`,
+/// ...) are recognized as tokens and ignored, so they are not carried here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PtrAttrs {
+    /// Marks an allocator only on a *return* type (`noalias ptr`). On parameters and call
+    /// arguments it is accepted and ignored — a mutable borrow is already the default there.
     pub noalias: bool,
     pub readonly: bool,
-    pub writeonly: bool,
-    pub nocapture: bool,
     pub owned: bool,
     pub moves: bool,
     pub frees: bool,
@@ -137,6 +140,8 @@ pub enum InstKind {
         ret_attrs: PtrAttrs,
         args: Vec<CallArg>,
         attrs: PtrAttrs,
+        /// Outgoing labels of an `invoke` (normal + unwind); empty for a plain `call`.
+        edges: Vec<String>,
     },
     Ret {
         val: Option<String>,
@@ -233,15 +238,6 @@ impl Instruction {
         out
     }
 
-    pub fn successors(&self) -> Vec<&str> {
-        match &self.kind {
-            InstKind::Br { targets, .. } | InstKind::Switch { targets, .. } => {
-                targets.iter().map(|s| s.as_str()).collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
     pub fn labeled_successors(&self) -> Vec<(&str, Option<String>)> {
         match &self.kind {
             InstKind::Br { targets, cond } => {
@@ -264,6 +260,7 @@ impl Instruction {
                     targets.iter().map(|t| (t.as_str(), None)).collect()
                 }
             }
+            InstKind::Call { edges, .. } => edges.iter().map(|t| (t.as_str(), None)).collect(),
             _ => Vec::new(),
         }
     }
@@ -279,6 +276,9 @@ impl Instruction {
             InstKind::Ret { val: Some(v), .. } => Some(format!("ret {v}")),
             InstKind::Ret { val: None, .. } => Some("ret void".to_string()),
             InstKind::Unreachable => Some("unreachable".to_string()),
+            InstKind::Call { callee, edges, .. } if !edges.is_empty() => {
+                Some(format!("invoke {callee}"))
+            }
             _ => None,
         }
     }

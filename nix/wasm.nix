@@ -25,6 +25,7 @@ pkgs.runCommand "borrir-wasm-${version}"
     ];
   }
   ''
+
     cp -r ${src} work
     chmod -R u+w work
     cd work

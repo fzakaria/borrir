@@ -386,4 +386,325 @@ entry:
 "#;
         assert_eq!(codes(bad_after_ret), vec!["E0000"]);
     }
+
+    #[test]
+    fn catches_borrow_conflict_across_blocks() {
+        let ir = r#"
+define i64 @cross_block_borrow() {
+entry:
+  %x = alloca i64
+  store i64 1, ptr %x
+  br label %borrow
+
+borrow:
+  %r = getelementptr i64, ptr %x, i64 0
+  br label %mutate
+
+mutate:
+  store i64 9, ptr %x
+  %v = load i64, ptr %r
+  ret i64 %v
+}
+"#;
+        assert_eq!(codes(ir), vec!["E0006"]);
+    }
+
+    #[test]
+    fn catches_borrow_conflict_when_derivations_are_reordered() {
+        // Ten GEP links whose definitions appear in reverse CFG order: provenance needs one
+        // fixed-point round per link, so a fixed small iteration cap would silently drop it.
+        let n = 10;
+        let mut ir = String::from(
+            "declare noalias ptr @libir_alloc(i64)\ndeclare void @libir_free(ptr)\n\ndefine i64 @reordered() {\nentry:\n  %x = call noalias ptr @libir_alloc(i64 128)\n  store i64 1, ptr %x\n  br label %b1\n\nuse:\n  call void @libir_free(ptr %x)\n  %v = load i64, ptr %p10\n  ret i64 %v\n\n",
+        );
+        for i in (1..=n).rev() {
+            let src = if i == 1 {
+                "%x".to_string()
+            } else {
+                format!("%p{}", i - 1)
+            };
+            let next = if i < n {
+                format!("b{}", i + 1)
+            } else {
+                "use".to_string()
+            };
+            ir.push_str(&format!(
+                "b{i}:\n  %p{i} = getelementptr i64, ptr {src}, i64 {i}\n  br label %{next}\n\n"
+            ));
+        }
+        ir.push_str("}\n");
+        let c = codes(&ir);
+        assert!(c.contains(&"E0002"), "expected E0002, got {c:?}");
+        assert!(c.contains(&"E0006"), "expected E0006, got {c:?}");
+    }
+
+    #[test]
+    fn reports_every_leaked_allocation_on_one_line() {
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+
+define i64 @two_leaks() {
+entry:
+  %a = call noalias ptr @libir_alloc(i64 8)
+  %b = call noalias ptr @libir_alloc(i64 8)
+  ret i64 0
+}
+"#;
+        assert_eq!(codes(ir), vec!["E0007", "E0007"]);
+    }
+
+    #[test]
+    fn catches_store_of_moved_pointer() {
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @consume(ptr "borrir.own")
+
+define i64 @store_moved() {
+entry:
+  %slot = alloca ptr
+  %p = call noalias ptr @libir_alloc(i64 8)
+  call void @consume(ptr %p)
+  store ptr %p, ptr %slot
+  ret i64 0
+}
+"#;
+        assert_eq!(codes(ir), vec!["E0001"]);
+    }
+
+    #[test]
+    fn follows_ownership_through_a_single_assignment_slot() {
+        // Returning the pointer that was stored in a stack slot is a move, not a leak.
+        let ok = r#"
+declare noalias ptr @libir_alloc(i64)
+
+define ptr @factory() {
+entry:
+  %slot = alloca ptr
+  %p = call noalias ptr @libir_alloc(i64 8)
+  store ptr %p, ptr %slot
+  %q = load ptr, ptr %slot
+  ret ptr %q
+}
+"#;
+        assert!(codes(ok).is_empty(), "expected ok, got {:?}", codes(ok));
+
+        // ...but a load through that slot after the allocation was freed is a use-after-free.
+        let bad = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+
+define i64 @bad() {
+entry:
+  %slot = alloca ptr
+  %p = call noalias ptr @libir_alloc(i64 8)
+  store ptr %p, ptr %slot
+  call void @libir_free(ptr %p)
+  %q = load ptr, ptr %slot
+  %v = load i64, ptr %q
+  ret i64 %v
+}
+"#;
+        let c = codes(bad);
+        assert!(
+            c.contains(&"E0002"),
+            "expected E0002 through the slot, got {c:?}"
+        );
+    }
+
+    #[test]
+    fn catches_stack_escape_into_unknown_memory() {
+        let ir = r#"
+@g = global ptr null
+
+define i64 @escape() {
+entry:
+  %x = alloca i64
+  %mem = load ptr, ptr @g
+  store ptr %x, ptr %mem
+  ret i64 0
+}
+"#;
+        assert_eq!(codes(ir), vec!["E0005"]);
+    }
+
+    #[test]
+    fn parses_invoke_and_landingpad_clauses() {
+        let ir = r#"
+declare void @consume(ptr "borrir.own")
+
+define i64 @throwing(ptr %p) {
+entry:
+  invoke void @consume(ptr %p)
+          to label %ok unwind label %lpad
+
+ok:
+  %v = load i64, ptr %p
+  ret i64 %v
+
+lpad:
+  %lp = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  ret i64 1
+}
+"#;
+        let res = check_ir("test.ll", ir, &CheckOptions::default());
+        let c: Vec<_> = res.diagnostics.iter().map(|d| d.code).collect();
+        assert!(!c.contains(&"E0000"), "invoke must parse, got {c:?}");
+        // The move into `invoke` must still be tracked.
+        assert!(c.contains(&"E0001"), "expected E0001, got {c:?}");
+        let graph = &res.graphs[0];
+        assert!(
+            graph.edges.iter().any(|e| e.to == "lpad"),
+            "invoke unwind edge missing: {:?}",
+            graph.edges
+        );
+    }
+
+    #[test]
+    fn instruction_metadata_declares_move_and_free() {
+        // Pins the `!borrir.*` half of the ownership DSL — parsed from the same vocabulary as the
+        // argument annotations. `!borrir.unsafe` is here too: without it this module would also
+        // report W0001 for the `inttoptr`.
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @take(ptr)
+declare void @drop_it(ptr)
+
+define i64 @metadata_move() {
+entry:
+  %p = call noalias ptr @libir_alloc(i64 8)
+  call void @take(ptr %p), !borrir.move !0
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define i64 @metadata_free() {
+entry:
+  %q = call noalias ptr @libir_alloc(i64 8)
+  call void @drop_it(ptr %q), !borrir.free !0
+  call void @drop_it(ptr %q)
+  ret i64 0
+}
+
+define i64 @metadata_unsafe(i64 %i) {
+entry:
+  %p = inttoptr i64 %i to ptr, !borrir.unsafe !0
+  ret i64 0
+}
+
+!0 = !{}
+"#;
+        assert_eq!(codes(ir), vec!["E0001", "E0002"]);
+    }
+
+    #[test]
+    fn call_site_borrir_mut_overrides_a_readonly_declaration() {
+        // `"borrir.mut"` on the argument says the callee really writes, even though its
+        // declaration claims `readonly`; without it, the declaration wins and this passes.
+        let annotated = r#"
+declare void @liar(ptr readonly)
+
+define i64 @annotated() {
+entry:
+  %x = alloca i64
+  store i64 1, ptr %x
+  %r = getelementptr i64, ptr %x, i64 0
+  call void @liar(ptr "borrir.mut" %x)
+  %v = load i64, ptr %r
+  ret i64 %v
+}
+"#;
+        assert_eq!(codes(annotated), vec!["E0006"]);
+
+        let unannotated = annotated.replace("ptr \"borrir.mut\" %x", "ptr %x");
+        assert!(
+            codes(&unannotated).is_empty(),
+            "expected ok, got {:?}",
+            codes(&unannotated)
+        );
+    }
+
+    #[test]
+    fn one_error_per_instruction_when_a_pointer_merges_two_roots() {
+        // `%p` merges two allocations, both possibly moved: that is one error for the use, but
+        // each leaked allocation is still reported at the return.
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @consume(ptr "borrir.own")
+
+define i64 @two_roots(i1 %c) {
+entry:
+  %a = call noalias ptr @libir_alloc(i64 8)
+  %b = call noalias ptr @libir_alloc(i64 8)
+  br i1 %c, label %left, label %right
+
+left:
+  call void @consume(ptr %a)
+  br label %merge
+
+right:
+  call void @consume(ptr %b)
+  br label %merge
+
+merge:
+  %p = phi ptr [ %a, %left ], [ %b, %right ]
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+"#;
+        assert_eq!(codes(ir), vec!["E0008", "E0007", "E0007"]);
+    }
+
+    #[test]
+    fn json_result_has_the_shape_its_consumer_reads() {
+        // site/js/app.js reads these fields out of the wasm bridge; silently dropping one would
+        // leave the playground showing "undefined" rather than failing.
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+
+define i64 @f() {
+entry:
+  %p = call noalias ptr @libir_alloc(i64 8)
+  ret i64 0
+}
+"#;
+        let json = render_json(&check_ir("test.ll", ir, &CheckOptions::default()));
+        for key in [
+            "\"ok\":",
+            "\"error_count\":",
+            "\"diagnostics\":[",
+            "\"text\":",
+            "\"dot\":",
+            "\"graphs\":[",
+            "\"roots\":[",
+        ] {
+            assert!(json.contains(key), "missing {key} in {json}");
+        }
+        assert!(json.contains("E0007"), "leak missing from {json}");
+        // The graph is `dot`; it is not duplicated as JSON arrays.
+        assert!(!json.contains("\"blocks\":"), "{json}");
+    }
+
+    #[test]
+    fn dot_node_ids_do_not_collide() {
+        let ir = r#"
+define i64 @labels(i1 %c) {
+entry:
+  br i1 %c, label %a.b, label %a_b
+
+a.b:
+  ret i64 1
+
+a_b:
+  ret i64 2
+}
+"#;
+        let res = check_ir("test.ll", ir, &CheckOptions::default());
+        let dot = render_dot(&res);
+        // Three blocks, three node declarations: colliding ids would merge two of them.
+        assert_eq!(dot.matches("fillcolor=").count(), 3, "{dot}");
+        assert!(dot.contains("label=\"a.b: "), "{dot}");
+        assert!(dot.contains("label=\"a_b: "), "{dot}");
+    }
 }

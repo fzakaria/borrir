@@ -7,9 +7,15 @@
   commit ? "main",
 }:
 pkgs.runCommand "borrir-site" { } ''
+
   mkdir -p $out
   cp -r ${../site}/. $out/
   cp ${../docs/img/mark.svg} $out/mark.svg
+  # The explorer links these paths, so the site serves the repo's own modules instead of a
+  # copy that can drift. Keep .github/workflows/pages.yml's path filter in step with this.
+  cp -r ${../libir} $out/libir
+  mkdir -p $out/packages/ir-hash/src
+  cp ${../packages/ir-hash/src/hash.ll} $out/packages/ir-hash/src/hash.ll
   chmod -R u+w $out
   rm -rf $out/pkg $out/vendor
   cp -r ${wasm}/pkg $out/pkg

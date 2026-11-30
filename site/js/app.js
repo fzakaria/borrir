@@ -2,6 +2,7 @@ import { checkIr, initWasm } from "./wasm.js";
 import { LIBIR_CATALOG, PRESETS } from "./presets.js";
 import { renderDotInto } from "./graph.js";
 import { highlightLlvmIr } from "./highlight.js";
+import { esc } from "./text.js";
 
 // Stamped by nix/site.nix at build time.
 const STORE_PATH = "__STORE_PATH__";
@@ -25,10 +26,6 @@ const diagPanel = document.getElementById("diag-panel");
 const graphPanel = document.getElementById("graph-panel");
 
 let ready = false;
-
-function esc(s) {
-  return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
 
 function repoBlobUrl(path) {
   const ref = COMMIT && !COMMIT.startsWith("__") ? COMMIT : "main";
@@ -185,21 +182,47 @@ function setupOutTabs() {
   }
 }
 
+// Fetched module sources, keyed by path: the explorer shows the repo's own files.
+const moduleCache = new Map();
+
+async function fetchModule(path) {
+  if (!moduleCache.has(path)) {
+    const resp = await fetch(path);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    moduleCache.set(path, await resp.text());
+  }
+  return moduleCache.get(path);
+}
+
 function setupLibir() {
   const listEl = document.getElementById("libir-list");
   const titleEl = document.getElementById("libir-title");
   const codeEl = document.getElementById("libir-code");
   const openBtn = document.getElementById("libir-open");
   let active = LIBIR_CATALOG[0];
+  let activeSource = "";
 
-  function select(mod) {
+  async function select(mod) {
     active = mod;
+    activeSource = "";
     titleEl.textContent = mod.path;
     titleEl.href = repoBlobUrl(mod.path);
     titleEl.title = `View ${mod.path} on GitHub`;
-    codeEl.innerHTML = highlightLlvmIr(mod.code);
     for (const b of listEl.querySelectorAll("button")) {
       b.classList.toggle("active", b.dataset.id === mod.id);
+    }
+    codeEl.textContent = "loading…";
+    try {
+      const source = await fetchModule(mod.path);
+      if (active !== mod) {
+        return; // another module was selected while this one loaded
+      }
+      activeSource = source;
+      codeEl.innerHTML = highlightLlvmIr(source);
+    } catch (err) {
+      codeEl.textContent = `could not load ${mod.path}: ${err.message}`;
     }
   }
 
@@ -214,7 +237,10 @@ function setupLibir() {
   }
 
   openBtn.addEventListener("click", () => {
-    irInput.value = active.code;
+    if (!activeSource) {
+      return;
+    }
+    irInput.value = activeSource;
     presetCaption.textContent = `${active.id} — ${active.desc}`;
     for (const a of presetsEl.querySelectorAll("a")) a.classList.remove("active");
     switchLane("playground");

@@ -1,8 +1,6 @@
 // Zero-dependency LLVM IR syntax highlighter for the playground and libir viewer.
 
-function esc(s) {
-  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
+import { esc } from "./text.js";
 
 const KEYWORDS = new Set([
   "define",

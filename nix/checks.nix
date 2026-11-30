@@ -16,39 +16,65 @@ in
 
   # Verify libir, ir-hash, and every intentional bug example.
   borrow-checks = pkgs.runCommand "borrir-borrow-checks" { nativeBuildInputs = [ borrir ]; } ''
+
     borrir check ${../libir} ${../packages/ir-hash/src/hash.ll}
 
+    # Each fixture states its diagnostics in its own header comment, so the gate asserts exactly
+    # that set: a missing code and an extra one are both failures. Asserting "at least E0008" let
+    # branch-free.ll and mutable-alias.ll drift away from their headers unnoticed.
     check_bug() {
       local file="$1"
-      local code="$2"
-      local diag_out
+      local expected="$2"
+      local diag_out code
       if diag_out=$(borrir check --no-color "$file" 2>&1); then
         echo "FAIL: $file unexpectedly passed"
         exit 1
       fi
-      if ! echo "$diag_out" | grep -q "error\[$code\]"; then
-        echo "FAIL: $file did not report $code"
-        echo "$diag_out"
-        exit 1
-      fi
+      for code in $expected; do
+        if ! echo "$diag_out" | grep -q "error\[$code\]"; then
+          echo "FAIL: $file did not report $code"
+          echo "$diag_out"
+          exit 1
+        fi
+      done
+      for code in E0001 E0002 E0003 E0004 E0005 E0006 E0007 E0008 W0001; do
+        case " $expected " in
+          *" $code "*) continue ;;
+        esac
+        if echo "$diag_out" | grep -q "error\[$code\]"; then
+          echo "FAIL: $file reports $code, which its header does not claim"
+          echo "$diag_out"
+          exit 1
+        fi
+      done
     }
 
-    check_bug ${../examples/bugs/use-after-move.ll} E0001
-    check_bug ${../examples/bugs/double-free.ll} E0002
-    check_bug ${../examples/bugs/mutable-alias.ll} E0003
-    check_bug ${../examples/bugs/dangling-stack.ll} E0005
-    check_bug ${../examples/bugs/heap-leak.ll} E0007
-    check_bug ${../examples/bugs/branch-free.ll} E0008
-    check_bug ${../examples/bugs/loop-free.ll} E0008
-    check_bug ${../examples/bugs/loop-free.ll} E0002
-    check_bug ${../examples/bugs/switch-handler.ll} E0001
-    check_bug ${../examples/bugs/switch-handler.ll} E0007
+    check_bug ${../examples/bugs/use-after-move.ll} "E0001"
+    check_bug ${../examples/bugs/double-free.ll} "E0002"
+    check_bug ${../examples/bugs/mutable-alias.ll} "E0003 E0006"
+    check_bug ${../examples/bugs/dangling-stack.ll} "E0005"
+    check_bug ${../examples/bugs/heap-leak.ll} "E0007"
+    check_bug ${../examples/bugs/branch-free.ll} "E0007 E0008"
+    check_bug ${../examples/bugs/loop-free.ll} "E0002 E0008"
+    check_bug ${../examples/bugs/switch-handler.ll} "E0001 E0007"
+
+    # The other half of the contract: real clang output must stay clean. These fixtures are
+    # what false positives look like in practice (phantom leaks for pointers returned through a
+    # stack slot, phantom aliasing for pointer copies through phis), so a regression here is as
+    # much a bug as a missed error above.
+    clean_out=$(borrir check --no-color ${../examples/regressions}/*.ll 2>&1) || {
+      echo "$clean_out"
+      echo "FAIL: examples/regressions must check cleanly"
+      exit 1
+    }
+    echo "$clean_out"
 
     touch $out
   '';
 
   # Drive the real compiled WebAssembly module from Node to verify the browser engine.
   wasm-check = pkgs.runCommand "borrir-wasm-check" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+
     node --input-type=module - <<'EOF'
     import fs from "node:fs";
 
@@ -96,6 +122,7 @@ in
         ];
       }
       ''
+
         test -f ${site}/index.html
         test -f ${site}/style.css
         test -f ${site}/js.*/app.js
@@ -122,6 +149,7 @@ in
 // lib.optionalAttrs (system == "x86_64-linux") {
   # Build, run, and verify real zero-libc x86_64 static ELF binaries + .bc packaging!
   e2e-x86_64 = pkgs.runCommand "borrir-e2e-x86_64" { nativeBuildInputs = [ borrir ]; } ''
+
     cp -r ${self} tree
     chmod -R u+w tree
     cd tree
@@ -140,6 +168,21 @@ in
 
     borrir pkg pack packages/ir-hash
     borrir pkg verify packages/ir-hash/dist/ir-hash-0.1.0.bc
+
+    # borrir.lock pins dependency hashes. Build the same project through two spellings of its
+    # path: the hash must not depend on how it is written (llvm-as embeds the input path in the
+    # module, which is why path dependencies hash their source). Then perturb the dependency —
+    # a comment would not change the source hash, so change a constant — and require the build to
+    # refuse until --update-lock accepts it.
+    borrir build examples/hash-demo --emit-bc
+    (cd examples/hash-demo && borrir build --emit-bc .)
+    sed -i 's/1099511628211/1099511628213/' packages/ir-hash/src/hash.ll
+    if borrir build examples/hash-demo --emit-bc 2>/dev/null; then
+      echo "FAIL: build accepted a dependency that changed under borrir.lock"
+      exit 1
+    fi
+    borrir build examples/hash-demo --emit-bc --update-lock
+    borrir build examples/hash-demo --emit-bc
 
     touch $out
   '';
