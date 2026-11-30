@@ -338,7 +338,8 @@ fn check_function(
     // 3. Register pointer roots and static provenance (SSA form makes provenance flow-insensitive!).
     let mut roots: BTreeMap<String, RootInfo> = BTreeMap::new();
     let mut prov: HashMap<String, Provenance> = HashMap::new();
-    let mut loans_by_reg: HashMap<String, Loan> = HashMap::new();
+    // BTreeMap keeps loan iteration order stable across runs (diagnostics must be deterministic).
+    let mut loans_by_reg: BTreeMap<String, Loan> = BTreeMap::new();
     let mut use_spans: HashMap<String, Span> = HashMap::new();
 
     for (gname, &is_const) in globals {
@@ -450,13 +451,56 @@ fn check_function(
         }
     }
 
+    // A stack slot that ever receives exactly one pointer value carries that value's
+    // provenance back out of `load` (single-assignment slot). Slots reused for several
+    // different pointers are ambiguous and stay untracked rather than guessed.
+    // ponytail: no points-to analysis; multi-value slots are simply not followed.
+    let mut slot_value: HashMap<String, Option<String>> = HashMap::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if let InstKind::Store {
+                val,
+                val_is_ptr: true,
+                ptr,
+            } = &inst.kind
+            {
+                let entry = slot_value
+                    .entry(ptr.clone())
+                    .or_insert_with(|| Some(val.clone()));
+                if entry.as_deref() != Some(val.as_str()) {
+                    *entry = None;
+                }
+            }
+        }
+    }
+
     // Propagate derived provenance to a fixed point (handles GEP, bitcast, select, phi).
-    for _ in 0..8 {
+    // A chain of dependencies can be as deep as the instruction count (e.g. a long chain of
+    // loop-carried `phi`s), so bound the iteration by program size instead of a fixed 8.
+    let n_insts: usize = func
+        .blocks
+        .iter()
+        .map(|b| b.instructions.len())
+        .sum::<usize>();
+    for _ in 0..(2 * n_insts + 2) {
         let mut changed = false;
         for blk in &func.blocks {
             for inst in &blk.instructions {
                 let Some(res) = &inst.result else { continue };
                 let derived = match &inst.kind {
+                    InstKind::Load {
+                        ptr,
+                        loads_ptr: true,
+                    } => {
+                        let is_stack_slot = roots
+                            .get(ptr)
+                            .map(|ri| ri.kind == RootKind::StackAlloca)
+                            .unwrap_or(false);
+                        match slot_value.get(ptr) {
+                            Some(Some(v)) if is_stack_slot => prov.get(v).cloned(),
+                            _ => None,
+                        }
+                    }
                     InstKind::GetElementPtr { base, indices } => prov.get(base).map(|p| {
                         let mut np = p.clone();
                         if inst.meta.shared || inst.meta.readonly {
@@ -548,7 +592,9 @@ fn check_function(
         }
     }
 
-    // Build loan entries for derived borrows (GEP / bitcast).
+    // Build loan entries for derived borrows (GEP / bitcast). A `phi`/`select` copy of a
+    // pointer is a second owner, not a borrow, so it is deliberately not a loan (that model
+    // would report clang's pointer-copy-through-phi code as aliasing violations).
     for blk in &func.blocks {
         for inst in &blk.instructions {
             if let Some(res) = &inst.result
@@ -576,6 +622,35 @@ fn check_function(
                             created_at: inst.span.clone(),
                         },
                     );
+                }
+            }
+        }
+    }
+
+    // Roots whose pointer is stored into memory this frame does not own (unknown provenance,
+    // heap, or a caller-visible pointer). Ownership left with that memory, so these roots are
+    // no longer leaks here. ponytail: only single-assignment stack slots are followed back out
+    // of `load`, so a pointer stashed in multi-value memory is dropped from leak tracking.
+    let mut escaped_roots: HashSet<String> = HashSet::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if let InstKind::Store {
+                val,
+                val_is_ptr: true,
+                ptr,
+            } = &inst.kind
+            {
+                let dest_escapes = store_dest_escapes(&prov, &roots, ptr);
+                if dest_escapes && let Some(vp) = prov.get(val) {
+                    for r in &vp.roots {
+                        if roots
+                            .get(r)
+                            .map(|ri| ri.kind.requires_drop())
+                            .unwrap_or(false)
+                        {
+                            escaped_roots.insert(r.clone());
+                        }
+                    }
                 }
             }
         }
@@ -625,10 +700,14 @@ fn check_function(
     }
 
     // 5. Diagnostic verification pass using converged CFG entry states + NLL liveness!
-    let mut seen_diags: HashSet<(String, usize, &'static str)> = HashSet::new();
+    // One instruction is reported once per (code, label): several roots of the same pointer
+    // (e.g. a `phi` merging two allocations) are one error, but two allocations leaking at the
+    // same `ret` carry distinct labels and are both reported. The message is deliberately not
+    // part of the key — it names the register/root and would split one error per root.
+    let mut seen_diags: HashSet<(usize, &'static str, String)> = HashSet::new();
     let mut error_events: Vec<OwnershipEvent> = Vec::new();
     let mut push_diag = |diag: Diagnostic, blk_label: &str| {
-        let key = (diag.function.clone(), diag.span.line, diag.code);
+        let key = (diag.span.line, diag.code, diag.primary_label.clone());
         if seen_diags.insert(key) {
             if diag.severity == Severity::Error {
                 error_blocks.insert(blk_label.to_string());
@@ -647,7 +726,6 @@ fn check_function(
 
     for (bi, blk) in func.blocks.iter().enumerate() {
         let mut state = in_states[bi].clone().unwrap_or_else(|| init_state.clone());
-        let mut active_loans: Vec<Loan> = Vec::new();
 
         for (ii, inst) in blk.instructions.iter().enumerate() {
             if inst.meta.unsafe_ok {
@@ -656,10 +734,14 @@ fn check_function(
             }
 
             let live_set = &live_after[bi][ii];
-            // Expire loans whose borrower SSA register is no longer live (Non-Lexical Lifetimes!).
-            active_loans.retain(|loan| {
-                live_set.contains(&loan.borrower) || inst_uses(inst, &loan.borrower)
-            });
+            // A loan is active exactly while its borrower is live (Non-Lexical Lifetimes!).
+            // Derived from liveness rather than a per-block list, so a borrow stays active
+            // across block boundaries instead of being forgotten at each label.
+            let active_loans: Vec<Loan> = loans_by_reg
+                .values()
+                .filter(|loan| live_set.contains(&loan.borrower) || inst_uses(inst, &loan.borrower))
+                .cloned()
+                .collect();
 
             match &inst.kind {
                 InstKind::IntToPtr { .. } => {
@@ -701,6 +783,19 @@ fn check_function(
                     val_is_ptr,
                     ptr,
                 } => {
+                    // Storing a pointer reads it: catch use-after-move/-free of the value itself.
+                    if *val_is_ptr {
+                        check_ptr_readable(
+                            val,
+                            &inst.span,
+                            func,
+                            &prov,
+                            &state,
+                            &blk.label,
+                            &mut push_diag,
+                        );
+                    }
+
                     // Check destination pointer is live and writable.
                     check_ptr_writable(
                         ptr,
@@ -715,28 +810,18 @@ fn check_function(
                         &mut push_diag,
                     );
 
-                    // Check if storing a local stack `alloca` pointer into an escaping location (param or global).
-                    if *val_is_ptr && let (Some(vp), Some(dp)) = (prov.get(val), prov.get(ptr)) {
-                        let stores_stack = vp.roots.iter().find(|r| {
-                            roots
-                                .get(*r)
-                                .map(|ri| ri.kind == RootKind::StackAlloca)
-                                .unwrap_or(false)
+                    // Check if storing a local stack `alloca` pointer into an escaping location
+                    // (caller-visible pointer, heap, global, or memory we cannot attribute).
+                    if *val_is_ptr {
+                        let stores_stack = prov.get(val).and_then(|vp| {
+                            vp.roots.iter().find(|r| {
+                                roots
+                                    .get(*r)
+                                    .map(|ri| ri.kind == RootKind::StackAlloca)
+                                    .unwrap_or(false)
+                            })
                         });
-                        let dest_escapes = dp.roots.iter().any(|r| {
-                            roots
-                                .get(r)
-                                .map(|ri| {
-                                    matches!(
-                                        ri.kind,
-                                        RootKind::ParamMut
-                                            | RootKind::ParamOwned
-                                            | RootKind::GlobalMut
-                                            | RootKind::HeapAlloc
-                                    )
-                                })
-                                .unwrap_or(false)
-                        });
+                        let dest_escapes = store_dest_escapes(&prov, &roots, ptr);
                         if let Some(stack_root) = stores_stack
                             && dest_escapes
                         {
@@ -828,7 +913,6 @@ fn check_function(
                             );
                         }
                         if live_set.contains(res) {
-                            active_loans.push(loan.clone());
                             events.push(OwnershipEvent {
                                 block: blk.label.clone(),
                                 line: inst.span.line,
@@ -1077,7 +1161,7 @@ fn check_function(
                         if !ri.kind.requires_drop() {
                             continue;
                         }
-                        if returned_roots.contains(rname) {
+                        if returned_roots.contains(rname) || escaped_roots.contains(rname) {
                             continue;
                         }
                         if let Some(st) = state.get(rname)
@@ -1687,6 +1771,26 @@ fn find_conflicting_loan<'a>(active: &'a [Loan], new_loan: &Loan) -> Option<&'a 
 
 fn inst_uses(inst: &Instruction, reg: &str) -> bool {
     inst.used_values().contains(&reg)
+}
+
+/// True when a store destination can outlive this frame: a known non-stack root, or memory we
+/// cannot attribute (e.g. a `load` result). Unknown memory is assumed to escape, because a
+/// pointer stored there may be read after this frame is gone.
+fn store_dest_escapes(
+    prov: &HashMap<String, Provenance>,
+    roots: &BTreeMap<String, RootInfo>,
+    dest: &str,
+) -> bool {
+    prov.get(dest)
+        .map(|dp| {
+            dp.roots.iter().any(|r| {
+                roots
+                    .get(r)
+                    .map(|ri| ri.kind != RootKind::StackAlloca)
+                    .unwrap_or(true)
+            })
+        })
+        .unwrap_or(true)
 }
 
 fn constant_index_path(indices: &[String]) -> Option<String> {

@@ -92,8 +92,9 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                     continue;
                 }
 
-                // Multi-line switch, call, or inline asm support: join continuation lines
-                // inside brackets/parens or after a trailing comma.
+                // Multi-line switch, call, invoke, or inline asm support: join continuation lines
+                // inside brackets/parens, after a trailing comma, or an `invoke` still missing its
+                // `to label ... unwind label ...` tail, plus `landingpad` clause lines.
                 let mut stmt = bcode.to_string();
                 while (!balanced_parens(&stmt) || !balanced_brackets(&stmt) || stmt.ends_with(','))
                     && i + 1 < lines.len()
@@ -105,6 +106,31 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                     }
                     stmt.push(' ');
                     stmt.push_str(next_c);
+                }
+                while i + 1 < lines.len() {
+                    let next_c = strip_comment(lines[i + 1]).trim();
+                    if next_c == "}" {
+                        break;
+                    }
+                    // `landingpad` clause lines (`cleanup`, `catch ...`, `filter ...`) belong to
+                    // the previous statement — unless the line is a block label of that name.
+                    let is_clause = stmt.contains("landingpad")
+                        && parse_block_label(next_c).is_none()
+                        && (next_c.starts_with("cleanup")
+                            || next_c.starts_with("catch ")
+                            || next_c.starts_with("filter "));
+                    let needs_invoke_tail = {
+                        let rhs = split_assignment(&stmt).1.trim();
+                        rhs.starts_with("invoke ")
+                            && (!rhs.contains("to label") || !rhs.contains("unwind label"))
+                    };
+                    if is_clause || needs_invoke_tail {
+                        i += 1;
+                        stmt.push(' ');
+                        stmt.push_str(next_c);
+                    } else {
+                        break;
+                    }
                 }
 
                 if let Some(label) = parse_block_label(&stmt) {
@@ -494,13 +520,14 @@ fn parse_instruction(
 }
 
 fn is_terminator(kind: &InstKind) -> bool {
-    matches!(
-        kind,
+    match kind {
         InstKind::Ret { .. }
-            | InstKind::Br { .. }
-            | InstKind::Switch { .. }
-            | InstKind::Unreachable
-    )
+        | InstKind::Br { .. }
+        | InstKind::Switch { .. }
+        | InstKind::Unreachable => true,
+        InstKind::Call { edges, .. } => !edges.is_empty(),
+        _ => false,
+    }
 }
 
 fn is_valid_top_level_directive(code: &str) -> bool {
@@ -791,6 +818,7 @@ fn parse_call(rhs: &str, meta: &PtrAttrs) -> InstKind {
             ret_attrs: PtrAttrs::default(),
             args,
             attrs: meta.clone(),
+            edges: Vec::new(),
         };
     }
 
@@ -844,7 +872,31 @@ fn parse_call(rhs: &str, meta: &PtrAttrs) -> InstKind {
         ret_attrs,
         args,
         attrs,
+        edges: if rhs.starts_with("invoke ") {
+            extract_invoke_targets(rhs)
+        } else {
+            Vec::new()
+        },
     }
+}
+
+/// Successor labels of `invoke ... to label %normal unwind label %lpad`.
+fn extract_invoke_targets(rhs: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["to label ", "unwind label "] {
+        if let Some(idx) = rhs.find(key) {
+            let lbl: String = rhs[idx + key.len()..]
+                .trim_start()
+                .trim_start_matches('%')
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ',')
+                .collect();
+            if !lbl.is_empty() {
+                out.push(lbl);
+            }
+        }
+    }
+    out
 }
 
 fn parse_asm_call(rhs: &str) -> (Vec<CallArg>, bool) {

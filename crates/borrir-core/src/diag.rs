@@ -1,5 +1,7 @@
 //! Rustc-style diagnostics, JSON serialization, and Graphviz DOT output.
 
+use std::collections::HashMap;
+
 use crate::ast::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,8 +268,8 @@ pub fn render_dot(result: &CheckResult) -> String {
             escape_dot(&g.name)
         ));
 
-        for blk in &g.blocks {
-            let id = format!("f{fi}_{}", sanitize_id(&blk.label));
+        for (bi, blk) in g.blocks.iter().enumerate() {
+            let id = format!("f{fi}_b{bi}");
             let mut lines = vec![format!("{}: ({} inst)", blk.label, blk.inst_count)];
             if !blk.entry_state.is_empty() {
                 lines.push(truncate_label(
@@ -294,9 +296,21 @@ pub fn render_dot(result: &CheckResult) -> String {
             ));
         }
 
+        let block_ids: HashMap<&str, usize> = g
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| (b.label.as_str(), bi))
+            .collect();
         for edge in &g.edges {
-            let f = format!("f{fi}_{}", sanitize_id(&edge.from));
-            let t = format!("f{fi}_{}", sanitize_id(&edge.to));
+            let (Some(&from), Some(&to)) = (
+                block_ids.get(edge.from.as_str()),
+                block_ids.get(edge.to.as_str()),
+            ) else {
+                continue;
+            };
+            let f = format!("f{fi}_b{from}");
+            let t = format!("f{fi}_b{to}");
             let mut attrs = Vec::new();
             if let Some(lbl) = &edge.label {
                 attrs.push(format!("label=\" {}\"", escape_dot(lbl)));
@@ -335,12 +349,6 @@ fn truncate_label(s: &str, max: usize) -> String {
         out.push_str("...");
         out
     }
-}
-
-fn sanitize_id(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
 }
 
 fn escape_dot(s: &str) -> String {
