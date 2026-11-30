@@ -169,19 +169,20 @@ in
     borrir pkg pack packages/ir-hash
     borrir pkg verify packages/ir-hash/dist/ir-hash-0.1.0.bc
 
-    # borrir.lock pins dependency hashes. A comment would not change the bitcode, so perturb a
-    # constant: the build must refuse until --update-lock accepts the new hash.
-    cd examples/hash-demo
-    borrir build --emit-bc .
-    borrir build --emit-bc .
-    sed -i 's/1099511628211/1099511628213/' ../../packages/ir-hash/src/hash.ll
-    if borrir build --emit-bc . 2>/dev/null; then
+    # borrir.lock pins dependency hashes. Build the same project through two spellings of its
+    # path: the hash must not depend on how it is written (llvm-as embeds the input path in the
+    # module, which is why path dependencies hash their source). Then perturb the dependency —
+    # a comment would not change the source hash, so change a constant — and require the build to
+    # refuse until --update-lock accepts it.
+    borrir build examples/hash-demo --emit-bc
+    (cd examples/hash-demo && borrir build --emit-bc .)
+    sed -i 's/1099511628211/1099511628213/' packages/ir-hash/src/hash.ll
+    if borrir build examples/hash-demo --emit-bc 2>/dev/null; then
       echo "FAIL: build accepted a dependency that changed under borrir.lock"
       exit 1
     fi
-    borrir build --emit-bc --update-lock .
-    borrir build --emit-bc .
-    cd ../..
+    borrir build examples/hash-demo --emit-bc --update-lock
+    borrir build examples/hash-demo --emit-bc
 
     touch $out
   '';

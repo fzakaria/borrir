@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use borrir_core::{CheckOptions, check_ir, render_dot, render_json, render_text};
-use manifest::{DependencySpec, LockEntry, load_manifest, write_lockfile};
+use manifest::{DependencySpec, LockEntry, LockFile, load_manifest, write_lockfile};
 use sha256::sha256_hex;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,7 +57,7 @@ fn print_usage() {
 USAGE:
   borrir check <file.ll|file.bc|dir>... [--format text|json|dot] [--strict] [--no-color]
   borrir graph <file.ll|file.bc>
-  borrir build [dir] [-o <output>] [--opt 0|1|2|3] [--emit-bc] [--no-check]
+  borrir build [dir] [-o <output>] [--opt 0|1|2|3] [--emit-bc] [--no-check] [--update-lock]
   borrir run   [dir] [--opt 0|1|2|3] [-- <args...>]
   borrir pkg init <name>
   borrir pkg pack [dir] [-o <dir>]
@@ -66,30 +66,76 @@ USAGE:
     );
 }
 
+/// The arguments of one subcommand, split into flags with their value (if the flag takes one) and
+/// positionals in order.
+///
+/// Each subcommand used to re-implement "if this flag takes the next argument, consume it" and its
+/// own unknown-option error, so arity lived in five places.
+struct ParsedArgs<'a> {
+    flags: Vec<(&'a str, Option<&'a str>)>,
+    positionals: Vec<&'a str>,
+}
+
+impl<'a> ParsedArgs<'a> {
+    fn parse(args: &'a [String], value_flags: &[&str]) -> Result<Self, String> {
+        let mut parsed = Self {
+            flags: Vec::new(),
+            positionals: Vec::new(),
+        };
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if !arg.starts_with('-') {
+                parsed.positionals.push(arg);
+                i += 1;
+            } else if value_flags.contains(&arg) {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value after `{arg}`"))?;
+                parsed.flags.push((arg, Some(value.as_str())));
+                i += 2;
+            } else {
+                parsed.flags.push((arg, None));
+                i += 1;
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// The single positional, for subcommands that take at most one path.
+    ///
+    /// It used to take the last one, which meant `borrir build examples/x --emit-bc .` silently
+    /// built `.` instead of `examples/x`.
+    fn only_positional(&self) -> Result<Option<&'a str>, String> {
+        match self.positionals.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some(only)),
+            many => Err(format!(
+                "expected at most one path, got {}: {}",
+                many.len(),
+                many.join(" ")
+            )),
+        }
+    }
+}
+
 fn cmd_check(args: &[String]) -> Result<(), String> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut format = "text".to_string();
     let mut strict = false;
     let mut color = std::io::stdout().is_terminal();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--format" | "-f" => {
-                i += 1;
-                format = args
-                    .get(i)
-                    .ok_or("missing value for --format (expected text, json, or dot)")?
-                    .clone();
-            }
+    let parsed = ParsedArgs::parse(args, &["--format", "-f"])?;
+    for (flag, value) in &parsed.flags {
+        match *flag {
+            "--format" | "-f" => format = value.unwrap_or_default().to_string(),
             "--strict" => strict = true,
             "--no-color" => color = false,
             "--color" => color = true,
-            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
-            p => paths.push(PathBuf::from(p)),
+            other => return Err(format!("unknown option `{other}`")),
         }
-        i += 1;
     }
+    paths.extend(parsed.positionals.iter().map(PathBuf::from));
 
     if paths.is_empty() {
         return Err("usage: borrir check <file.ll|file.bc|dir>...".to_string());
@@ -140,40 +186,172 @@ fn cmd_graph(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// One dependency resolved to bitcode: the artifacts to link, and the lockfile entry recording
+/// what was verified. `libir` contributes four modules, the other dependency kinds one.
+struct ResolvedDependency {
+    bitcode: Vec<PathBuf>,
+    lock: LockEntry,
+}
+
+/// Borrow-check one module and abort the build, printing its diagnostics, if it fails.
+fn check_or_abort(
+    file: &str,
+    source: &str,
+    subject: &str,
+    opts: &CheckOptions,
+) -> Result<(), String> {
+    let res = check_ir(file, source, opts);
+    if res.is_ok() {
+        return Ok(());
+    }
+    eprint!("{}", render_text(&res, std::io::stderr().is_terminal()));
+    Err(format!("{subject} failed borrow check"))
+}
+
+/// Resolve one dependency from `borrir.toml` into verified bitcode: check it (unless the caller
+/// skipped checking), assemble or read it, and describe it for `borrir.lock`. The three kinds
+/// differ only in where the source comes from and how it is hashed.
+fn resolve_dependency(
+    name: &str,
+    spec: &DependencySpec,
+    project_dir: &Path,
+    build_dir: &Path,
+    opts: &CheckOptions,
+    skip_check: bool,
+) -> Result<ResolvedDependency, String> {
+    match spec {
+        DependencySpec::Builtin => {
+            if name != "libir" {
+                return Err(format!("unknown builtin package `{name}`"));
+            }
+            let libir_dir = build_dir.join("libir");
+            fs::create_dir_all(&libir_dir)
+                .map_err(|e| format!("failed to create {}: {e}", libir_dir.display()))?;
+            let mut hash_buf = Vec::new();
+            let mut modules = Vec::new();
+            let mut bitcode = Vec::new();
+            for m in libir::LIBIR_MODULES {
+                if !skip_check {
+                    check_or_abort(
+                        m.filename,
+                        m.source,
+                        &format!("builtin `{}`", m.filename),
+                        opts,
+                    )?;
+                }
+                let ll_path = libir_dir.join(format!("{}.ll", m.name));
+                let bc_path = libir_dir.join(format!("{}.bc", m.name));
+                fs::write(&ll_path, m.source)
+                    .map_err(|e| format!("failed to write {}: {e}", ll_path.display()))?;
+                toolchain::llvm_as(&ll_path, &bc_path)?;
+                hash_buf.extend_from_slice(m.source.as_bytes());
+                modules.push(m.filename.to_string());
+                bitcode.push(bc_path);
+            }
+            Ok(ResolvedDependency {
+                bitcode,
+                lock: LockEntry {
+                    name: "libir".to_string(),
+                    source: "builtin".to_string(),
+                    sha256: sha256_hex(&hash_buf),
+                    modules,
+                },
+            })
+        }
+        DependencySpec::Path(rel) => {
+            let dep_dir = project_dir.join(rel);
+            let dep_manifest = load_manifest(&dep_dir)?;
+            let entry_ll = dep_dir.join(&dep_manifest.entry);
+            let src = fs::read_to_string(&entry_ll)
+                .map_err(|e| format!("failed to read {}: {e}", entry_ll.display()))?;
+            if !skip_check {
+                check_or_abort(
+                    &entry_ll.display().to_string(),
+                    &src,
+                    &format!("dependency `{name}`"),
+                    opts,
+                )?;
+            }
+            let dep_bc = build_dir.join(format!("dep-{name}.bc"));
+            toolchain::llvm_as(&entry_ll, &dep_bc)?;
+            Ok(ResolvedDependency {
+                bitcode: vec![dep_bc],
+                lock: LockEntry {
+                    name: name.to_string(),
+                    source: format!("path:{}", rel.display()),
+                    // Hash the source, not the assembled .bc: `llvm-as` embeds the input path in
+                    // the module, so the same dependency assembled as `examples/dep` and as `.`
+                    // produced different bytes and refused to match its own lockfile.
+                    sha256: sha256_hex(src.as_bytes()),
+                    modules: vec![dep_manifest.entry],
+                },
+            })
+        }
+        DependencySpec::Bitcode { path, sha256 } => {
+            let bc_path = project_dir.join(path);
+            let bc_bytes = fs::read(&bc_path)
+                .map_err(|e| format!("failed to read {}: {e}", bc_path.display()))?;
+            let actual = sha256_hex(&bc_bytes);
+            if let Some(expected) = sha256
+                && &actual != expected
+            {
+                return Err(format!(
+                    "sha256 mismatch for `{name}` ({}): expected {expected}, got {actual}",
+                    bc_path.display()
+                ));
+            }
+            // `borrir.toml`'s own `sha256` (above) is the shipping pin; the lockfile is the
+            // independent second one, checked by `LockFile::accept` after this returns.
+            if !skip_check {
+                let dis = toolchain::llvm_dis_to_string(&bc_path)?;
+                check_or_abort(
+                    &bc_path.display().to_string(),
+                    &dis,
+                    &format!("bitcode dependency `{name}`"),
+                    opts,
+                )?;
+            }
+            Ok(ResolvedDependency {
+                bitcode: vec![bc_path.clone()],
+                lock: LockEntry {
+                    name: name.to_string(),
+                    source: format!("bc:{}", path.display()),
+                    sha256: actual,
+                    modules: vec![path.display().to_string()],
+                },
+            })
+        }
+    }
+}
+
 fn cmd_build(args: &[String]) -> Result<PathBuf, String> {
     let mut dir = PathBuf::from(".");
     let mut out_override: Option<PathBuf> = None;
     let mut opt_level: u8 = 2;
     let mut emit_bc = false;
     let mut skip_check = false;
+    let mut update_lock = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--output" => {
-                i += 1;
-                out_override = Some(PathBuf::from(
-                    args.get(i).ok_or("missing path after -o/--output")?,
-                ));
-            }
+    let parsed = ParsedArgs::parse(args, &["-o", "--output", "--opt", "-O"])?;
+    for (flag, value) in &parsed.flags {
+        match *flag {
+            "-o" | "--output" => out_override = Some(PathBuf::from(value.unwrap_or_default())),
             "--opt" | "-O" => {
-                i += 1;
-                let s = args.get(i).ok_or("missing level after --opt")?;
-                opt_level = s
+                let level = value.unwrap_or_default();
+                opt_level = level
                     .parse::<u8>()
-                    .map_err(|_| format!("invalid --opt level `{s}` (expected 0..=3)"))?;
-                if opt_level > 3 {
-                    return Err(format!(
-                        "invalid --opt level `{opt_level}` (expected 0..=3)"
-                    ));
-                }
+                    .ok()
+                    .filter(|level| *level <= 3)
+                    .ok_or_else(|| format!("invalid --opt level `{level}` (expected 0..=3)"))?;
             }
             "--emit-bc" => emit_bc = true,
             "--no-check" => skip_check = true,
-            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
-            p => dir = PathBuf::from(p),
+            "--update-lock" => update_lock = true,
+            other => return Err(format!("unknown option `{other}`")),
         }
-        i += 1;
+    }
+    if let Some(positional) = parsed.only_positional()? {
+        dir = PathBuf::from(positional);
     }
 
     let manifest = load_manifest(&dir)?;
@@ -184,101 +362,19 @@ fn cmd_build(args: &[String]) -> Result<PathBuf, String> {
     let mut bc_inputs: Vec<PathBuf> = Vec::new();
     let mut lock_entries: Vec<LockEntry> = Vec::new();
     let opts = CheckOptions::default();
-    let color = std::io::stderr().is_terminal();
 
-    // 1. Resolve, borrow-check, and assemble dependencies.
+    // 1. Resolve, borrow-check, and assemble dependencies, holding each one to borrir.lock.
+    let mut lock = LockFile::load(&dir)?;
     for (dep_name, spec) in &manifest.dependencies {
-        match spec {
-            DependencySpec::Builtin => {
-                if dep_name != "libir" {
-                    return Err(format!("unknown builtin package `{dep_name}`"));
-                }
-                let libir_dir = build_dir.join("libir");
-                fs::create_dir_all(&libir_dir)
-                    .map_err(|e| format!("failed to create {}: {e}", libir_dir.display()))?;
-                let mut hash_buf = Vec::new();
-                let mut mod_names = Vec::new();
-                for m in libir::LIBIR_MODULES {
-                    if !skip_check {
-                        let res = check_ir(m.filename, m.source, &opts);
-                        if !res.is_ok() {
-                            eprint!("{}", render_text(&res, color));
-                            return Err(format!("builtin `{}` failed borrow check", m.filename));
-                        }
-                    }
-                    let ll_path = libir_dir.join(format!("{}.ll", m.name));
-                    let bc_path = libir_dir.join(format!("{}.bc", m.name));
-                    fs::write(&ll_path, m.source)
-                        .map_err(|e| format!("failed to write {}: {e}", ll_path.display()))?;
-                    toolchain::llvm_as(&ll_path, &bc_path)?;
-                    hash_buf.extend_from_slice(m.source.as_bytes());
-                    mod_names.push(m.filename.to_string());
-                    bc_inputs.push(bc_path);
-                }
-                lock_entries.push(LockEntry {
-                    name: "libir".to_string(),
-                    source: "builtin".to_string(),
-                    sha256: sha256_hex(&hash_buf),
-                    modules: mod_names,
-                });
-            }
-            DependencySpec::Path(rel) => {
-                let dep_dir = dir.join(rel);
-                let dep_manifest = load_manifest(&dep_dir)?;
-                let entry_ll = dep_dir.join(&dep_manifest.entry);
-                let src = fs::read_to_string(&entry_ll)
-                    .map_err(|e| format!("failed to read {}: {e}", entry_ll.display()))?;
-                if !skip_check {
-                    let res = check_ir(&entry_ll.display().to_string(), &src, &opts);
-                    if !res.is_ok() {
-                        eprint!("{}", render_text(&res, color));
-                        return Err(format!("dependency `{dep_name}` failed borrow check"));
-                    }
-                }
-                let dep_bc = build_dir.join(format!("dep-{dep_name}.bc"));
-                toolchain::llvm_as(&entry_ll, &dep_bc)?;
-                let bc_bytes = fs::read(&dep_bc)
-                    .map_err(|e| format!("failed to read {}: {e}", dep_bc.display()))?;
-                lock_entries.push(LockEntry {
-                    name: dep_name.clone(),
-                    source: format!("path:{}", rel.display()),
-                    sha256: sha256_hex(&bc_bytes),
-                    modules: vec![dep_manifest.entry],
-                });
-                bc_inputs.push(dep_bc);
-            }
-            DependencySpec::Bitcode { path, sha256 } => {
-                let bc_path = dir.join(path);
-                let bc_bytes = fs::read(&bc_path)
-                    .map_err(|e| format!("failed to read {}: {e}", bc_path.display()))?;
-                let actual = sha256_hex(&bc_bytes);
-                if let Some(expected) = sha256
-                    && &actual != expected
-                {
-                    return Err(format!(
-                        "sha256 mismatch for `{dep_name}` ({}): expected {expected}, got {actual}",
-                        bc_path.display()
-                    ));
-                }
-                if !skip_check {
-                    let dis = toolchain::llvm_dis_to_string(&bc_path)?;
-                    let res = check_ir(&bc_path.display().to_string(), &dis, &opts);
-                    if !res.is_ok() {
-                        eprint!("{}", render_text(&res, color));
-                        return Err(format!(
-                            "bitcode dependency `{dep_name}` failed borrow check"
-                        ));
-                    }
-                }
-                lock_entries.push(LockEntry {
-                    name: dep_name.clone(),
-                    source: format!("bc:{}", path.display()),
-                    sha256: actual,
-                    modules: vec![path.display().to_string()],
-                });
-                bc_inputs.push(bc_path);
-            }
+        let input = resolve_dependency(dep_name, spec, &dir, &build_dir, &opts, skip_check)?;
+        if !update_lock {
+            lock.accept(dep_name, &input.lock.sha256)?;
         }
+        bc_inputs.extend(input.bitcode);
+        lock_entries.push(input.lock);
+    }
+    if !update_lock {
+        lock.check_complete()?;
     }
 
     // 2. Borrow-check and assemble the project's own entry IR.
@@ -286,11 +382,12 @@ fn cmd_build(args: &[String]) -> Result<PathBuf, String> {
     let entry_src = fs::read_to_string(&entry_ll)
         .map_err(|e| format!("failed to read {}: {e}", entry_ll.display()))?;
     if !skip_check {
-        let res = check_ir(&entry_ll.display().to_string(), &entry_src, &opts);
-        if !res.is_ok() {
-            eprint!("{}", render_text(&res, color));
-            return Err("borrow check failed; aborting build".to_string());
-        }
+        check_or_abort(
+            &entry_ll.display().to_string(),
+            &entry_src,
+            "project entry",
+            &opts,
+        )?;
     }
     let entry_bc = build_dir.join(format!("{}.entry.bc", manifest.name));
     toolchain::llvm_as(&entry_ll, &entry_bc)?;
@@ -400,16 +497,15 @@ entry:
 fn pkg_pack(args: &[String]) -> Result<(), String> {
     let mut dir = PathBuf::from(".");
     let mut out_dir: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--out-dir" => {
-                i += 1;
-                out_dir = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
-            }
-            p => dir = PathBuf::from(p),
+    let parsed = ParsedArgs::parse(args, &["-o", "--out-dir"])?;
+    for (flag, value) in &parsed.flags {
+        match *flag {
+            "-o" | "--out-dir" => out_dir = Some(PathBuf::from(value.unwrap_or_default())),
+            other => return Err(format!("unknown option `{other}`")),
         }
-        i += 1;
+    }
+    if let Some(positional) = parsed.only_positional()? {
+        dir = PathBuf::from(positional);
     }
 
     let manifest = load_manifest(&dir)?;
@@ -461,16 +557,15 @@ fn pkg_pack(args: &[String]) -> Result<(), String> {
 fn pkg_verify(args: &[String]) -> Result<(), String> {
     let mut bc_path: Option<PathBuf> = None;
     let mut expected_sha: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--sha256" => {
-                i += 1;
-                expected_sha = Some(args.get(i).ok_or("missing value after --sha256")?.clone());
-            }
-            p => bc_path = Some(PathBuf::from(p)),
+    let parsed = ParsedArgs::parse(args, &["--sha256"])?;
+    for (flag, value) in &parsed.flags {
+        match *flag {
+            "--sha256" => expected_sha = value.map(str::to_string),
+            other => return Err(format!("unknown option `{other}`")),
         }
-        i += 1;
+    }
+    if let Some(positional) = parsed.only_positional()? {
+        bc_path = Some(PathBuf::from(positional));
     }
     let path = bc_path.ok_or("usage: borrir pkg verify <package.bc> [--sha256 <hash>]")?;
     let bytes = fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
