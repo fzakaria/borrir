@@ -562,6 +562,101 @@ lpad:
     }
 
     #[test]
+    fn instruction_metadata_declares_move_and_free() {
+        // Pins the `!borrir.*` half of the ownership DSL — parsed from the same vocabulary as the
+        // argument annotations. `!borrir.unsafe` is here too: without it this module would also
+        // report W0001 for the `inttoptr`.
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @take(ptr)
+declare void @drop_it(ptr)
+
+define i64 @metadata_move() {
+entry:
+  %p = call noalias ptr @libir_alloc(i64 8)
+  call void @take(ptr %p), !borrir.move !0
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+
+define i64 @metadata_free() {
+entry:
+  %q = call noalias ptr @libir_alloc(i64 8)
+  call void @drop_it(ptr %q), !borrir.free !0
+  call void @drop_it(ptr %q)
+  ret i64 0
+}
+
+define i64 @metadata_unsafe(i64 %i) {
+entry:
+  %p = inttoptr i64 %i to ptr, !borrir.unsafe !0
+  ret i64 0
+}
+
+!0 = !{}
+"#;
+        assert_eq!(codes(ir), vec!["E0001", "E0002"]);
+    }
+
+    #[test]
+    fn call_site_borrir_mut_overrides_a_readonly_declaration() {
+        // `"borrir.mut"` on the argument says the callee really writes, even though its
+        // declaration claims `readonly`; without it, the declaration wins and this passes.
+        let annotated = r#"
+declare void @liar(ptr readonly)
+
+define i64 @annotated() {
+entry:
+  %x = alloca i64
+  store i64 1, ptr %x
+  %r = getelementptr i64, ptr %x, i64 0
+  call void @liar(ptr "borrir.mut" %x)
+  %v = load i64, ptr %r
+  ret i64 %v
+}
+"#;
+        assert_eq!(codes(annotated), vec!["E0006"]);
+
+        let unannotated = annotated.replace("ptr \"borrir.mut\" %x", "ptr %x");
+        assert!(
+            codes(&unannotated).is_empty(),
+            "expected ok, got {:?}",
+            codes(&unannotated)
+        );
+    }
+
+    #[test]
+    fn one_error_per_instruction_when_a_pointer_merges_two_roots() {
+        // `%p` merges two allocations, both possibly moved: that is one error for the use, but
+        // each leaked allocation is still reported at the return.
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @consume(ptr "borrir.own")
+
+define i64 @two_roots(i1 %c) {
+entry:
+  %a = call noalias ptr @libir_alloc(i64 8)
+  %b = call noalias ptr @libir_alloc(i64 8)
+  br i1 %c, label %left, label %right
+
+left:
+  call void @consume(ptr %a)
+  br label %merge
+
+right:
+  call void @consume(ptr %b)
+  br label %merge
+
+merge:
+  %p = phi ptr [ %a, %left ], [ %b, %right ]
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+"#;
+        assert_eq!(codes(ir), vec!["E0008", "E0007", "E0007"]);
+    }
+
+    #[test]
     fn dot_node_ids_do_not_collide() {
         let ir = r#"
 define i64 @labels(i1 %c) {
