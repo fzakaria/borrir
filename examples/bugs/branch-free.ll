@@ -1,4 +1,5 @@
-; E0008: pointer freed on one CFG branch, then dereferenced after merge.
+; E0008 + E0007: pointer freed on one CFG branch, then dereferenced after merge — and leaked
+; on the branch that does not free it.
 declare noalias ptr @libir_alloc(i64)
 declare void @libir_free(ptr)
 

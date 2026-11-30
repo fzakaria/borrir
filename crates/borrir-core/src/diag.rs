@@ -358,168 +358,166 @@ fn escape_dot(s: &str) -> String {
 }
 
 /// Hand-rolled zero-dependency JSON serializer for CLI `--format json` and WASM bridge.
+/// Minimal JSON writer for the result document.
+///
+/// It tracks whether the object or array being written already holds an element, so no call site
+/// carries an "is this the first field?" flag — the only way a document could come out malformed.
+struct JsonWriter {
+    out: String,
+    /// One entry per open container: does it already hold an element?
+    open: Vec<bool>,
+}
+
+impl JsonWriter {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            open: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+
+    fn string(&mut self, key: &str, value: &str) {
+        self.key(key);
+        push_json_str(&mut self.out, value);
+    }
+
+    fn number(&mut self, key: &str, value: usize) {
+        self.key(key);
+        self.out.push_str(&value.to_string());
+    }
+
+    fn boolean(&mut self, key: &str, value: bool) {
+        self.key(key);
+        self.out.push_str(if value { "true" } else { "false" });
+    }
+
+    fn null(&mut self, key: &str) {
+        self.key(key);
+        self.out.push_str("null");
+    }
+
+    /// A span as `{line, col, len, text}`, the shape every diagnostic label uses.
+    fn span(&mut self, key: &str, span: &Span) {
+        self.begin_object(Some(key));
+        self.number("line", span.line);
+        self.number("col", span.col);
+        self.number("len", span.len);
+        self.string("text", &span.text);
+        self.end_object();
+    }
+
+    /// `key` names the object/array when it is a field's value; `None` for an array element or
+    /// the document root.
+    fn begin_object(&mut self, key: Option<&str>) {
+        self.begin('{', key);
+    }
+
+    fn begin_array(&mut self, key: Option<&str>) {
+        self.begin('[', key);
+    }
+
+    fn end_object(&mut self) {
+        self.end('}');
+    }
+
+    fn end_array(&mut self) {
+        self.end(']');
+    }
+
+    fn key(&mut self, key: &str) {
+        self.separator();
+        push_json_str(&mut self.out, key);
+        self.out.push(':');
+    }
+
+    fn begin(&mut self, bracket: char, key: Option<&str>) {
+        match key {
+            Some(key) => self.key(key),
+            None => self.separator(),
+        }
+        self.out.push(bracket);
+        self.open.push(true);
+    }
+
+    fn end(&mut self, bracket: char) {
+        self.out.push(bracket);
+        self.open.pop();
+    }
+
+    fn separator(&mut self) {
+        if let Some(first) = self.open.last_mut() {
+            if !*first {
+                self.out.push(',');
+            }
+            *first = false;
+        }
+    }
+}
+
+/// The machine-readable result: the diagnostics, the CLI's text rendering, the Graphviz CFG, and
+/// each pointer root's final state. The graph itself is `dot` — blocks, edges and events are not
+/// duplicated here.
 pub fn render_json(result: &CheckResult) -> String {
-    let mut out = String::with_capacity(1024);
-    out.push('{');
-    push_kv_str(&mut out, "file", &result.file, false);
-    push_kv_bool(&mut out, "ok", result.is_ok(), true);
-    push_kv_usize(
-        &mut out,
-        "functions_checked",
-        result.functions_checked,
-        true,
-    );
-    push_kv_usize(
-        &mut out,
-        "instructions_checked",
-        result.instructions_checked,
-        true,
-    );
-    push_kv_usize(&mut out, "error_count", result.error_count(), true);
-    push_kv_usize(&mut out, "warning_count", result.warning_count(), true);
+    let mut json = JsonWriter::new();
+    json.begin_object(None);
+    json.string("file", &result.file);
+    json.boolean("ok", result.is_ok());
+    json.number("functions_checked", result.functions_checked);
+    json.number("instructions_checked", result.instructions_checked);
+    json.number("error_count", result.error_count());
+    json.number("warning_count", result.warning_count());
+    json.string("text", &render_text(result, false));
+    json.string("dot", &render_dot(result));
 
-    out.push_str(",\"text\":");
-    push_json_str(&mut out, &render_text(result, false));
-
-    out.push_str(",\"dot\":");
-    push_json_str(&mut out, &render_dot(result));
-
-    out.push_str(",\"diagnostics\":[");
-    for (idx, d) in result.diagnostics.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
+    json.begin_array(Some("diagnostics"));
+    for diag in &result.diagnostics {
+        json.begin_object(None);
+        json.string("code", diag.code);
+        json.string("severity", diag.severity.as_str());
+        json.string("function", &diag.function);
+        json.string("message", &diag.message);
+        json.string("primary_label", &diag.primary_label);
+        json.span("span", &diag.span);
+        json.begin_array(Some("secondary"));
+        for label in &diag.secondary {
+            json.begin_object(None);
+            json.string("message", &label.message);
+            json.span("span", &label.span);
+            json.end_object();
         }
-        out.push('{');
-        push_kv_str(&mut out, "code", d.code, false);
-        push_kv_str(&mut out, "severity", d.severity.as_str(), true);
-        push_kv_str(&mut out, "function", &d.function, true);
-        push_kv_str(&mut out, "message", &d.message, true);
-        push_kv_str(&mut out, "primary_label", &d.primary_label, true);
-        out.push_str(",\"span\":");
-        push_span_json(&mut out, &d.span);
-        out.push_str(",\"secondary\":[");
-        for (si, s) in d.secondary.iter().enumerate() {
-            if si > 0 {
-                out.push(',');
-            }
-            out.push('{');
-            push_kv_str(&mut out, "message", &s.message, false);
-            out.push_str(",\"span\":");
-            push_span_json(&mut out, &s.span);
-            out.push('}');
+        json.end_array();
+        match &diag.help {
+            Some(help) => json.string("help", help),
+            None => json.null("help"),
         }
-        out.push(']');
-        if let Some(h) = &d.help {
-            push_kv_str(&mut out, "help", h, true);
-        } else {
-            out.push_str(",\"help\":null");
-        }
-        out.push('}');
+        json.end_object();
     }
-    out.push(']');
+    json.end_array();
 
-    out.push_str(",\"graphs\":[");
-    for (gi, g) in result.graphs.iter().enumerate() {
-        if gi > 0 {
-            out.push(',');
+    json.begin_array(Some("graphs"));
+    for graph in &result.graphs {
+        json.begin_object(None);
+        json.string("name", &graph.name);
+        json.begin_array(Some("roots"));
+        for root in &graph.roots {
+            json.begin_object(None);
+            json.string("name", &root.name);
+            json.string("kind", &root.kind);
+            json.number("line", root.line);
+            json.string("final_state", &root.final_state);
+            json.end_object();
         }
-        out.push('{');
-        push_kv_str(&mut out, "name", &g.name, false);
-        out.push_str(",\"blocks\":[");
-        for (bi, b) in g.blocks.iter().enumerate() {
-            if bi > 0 {
-                out.push(',');
-            }
-            out.push('{');
-            push_kv_str(&mut out, "label", &b.label, false);
-            push_kv_usize(&mut out, "start_line", b.start_line, true);
-            push_kv_usize(&mut out, "inst_count", b.inst_count, true);
-            push_kv_bool(&mut out, "has_error", b.has_error, true);
-            push_kv_bool(&mut out, "is_exit", b.is_exit, true);
-            out.push('}');
-        }
-        out.push_str("],\"edges\":[");
-        for (ei, e) in g.edges.iter().enumerate() {
-            if ei > 0 {
-                out.push(',');
-            }
-            out.push('{');
-            push_kv_str(&mut out, "from", &e.from, false);
-            push_kv_str(&mut out, "to", &e.to, true);
-            if let Some(lbl) = &e.label {
-                push_kv_str(&mut out, "label", lbl, true);
-            } else {
-                out.push_str(",\"label\":null");
-            }
-            push_kv_bool(&mut out, "is_back_edge", e.is_back_edge, true);
-            out.push('}');
-        }
-        out.push_str("],\"roots\":[");
-        for (ri, r) in g.roots.iter().enumerate() {
-            if ri > 0 {
-                out.push(',');
-            }
-            out.push('{');
-            push_kv_str(&mut out, "name", &r.name, false);
-            push_kv_str(&mut out, "kind", &r.kind, true);
-            push_kv_usize(&mut out, "line", r.line, true);
-            push_kv_str(&mut out, "final_state", &r.final_state, true);
-            out.push('}');
-        }
-        out.push_str("],\"events\":[");
-        for (evi, ev) in g.events.iter().enumerate() {
-            if evi > 0 {
-                out.push(',');
-            }
-            out.push('{');
-            push_kv_str(&mut out, "block", &ev.block, false);
-            push_kv_usize(&mut out, "line", ev.line, true);
-            push_kv_str(&mut out, "kind", &ev.kind, true);
-            push_kv_str(&mut out, "root", &ev.root, true);
-            push_kv_str(&mut out, "reg", &ev.reg, true);
-            push_kv_str(&mut out, "detail", &ev.detail, true);
-            out.push('}');
-        }
-        out.push_str("]}");
+        json.end_array();
+        json.end_object();
     }
-    out.push_str("]}");
-    out
-}
+    json.end_array();
 
-fn push_span_json(out: &mut String, span: &Span) {
-    out.push('{');
-    push_kv_usize(out, "line", span.line, false);
-    push_kv_usize(out, "col", span.col, true);
-    push_kv_usize(out, "len", span.len, true);
-    push_kv_str(out, "text", &span.text, true);
-    out.push('}');
-}
-
-fn push_kv_str(out: &mut String, k: &str, v: &str, comma: bool) {
-    if comma {
-        out.push(',');
-    }
-    push_json_str(out, k);
-    out.push(':');
-    push_json_str(out, v);
-}
-
-fn push_kv_usize(out: &mut String, k: &str, v: usize, comma: bool) {
-    if comma {
-        out.push(',');
-    }
-    push_json_str(out, k);
-    out.push(':');
-    out.push_str(&v.to_string());
-}
-
-fn push_kv_bool(out: &mut String, k: &str, v: bool, comma: bool) {
-    if comma {
-        out.push(',');
-    }
-    push_json_str(out, k);
-    out.push(':');
-    out.push_str(if v { "true" } else { "false" });
+    json.end_object();
+    json.finish()
 }
 
 fn push_json_str(out: &mut String, s: &str) {

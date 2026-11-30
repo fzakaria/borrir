@@ -258,8 +258,10 @@ entry:
     id: "mutable-alias",
     label: "mutable-alias",
     kind: "bug",
-    caption: "E0003: passing two aliasing mutable pointers to a noalias function",
-    code: `; E0003: %a and %b both derive from %x and are passed as mutable noalias args.
+    caption:
+      "E0003 x2 + E0006: two mutable borrows of the same field, rejected where the second is created and when both are passed",
+    code: `; E0003 x2 + E0006: %a and %b both derive from %x, so the second borrow conflicts with
+; the first, passing both conflicts inside the call, and using %a while %b is live conflicts.
 declare void @swap(ptr noalias, ptr noalias)
 
 define void @bad_alias() {
@@ -427,189 +429,31 @@ entry:
   },
 ];
 
+/**
+ * The library modules the explorer shows. Each entry is a *reference* to a file in the repo:
+ * the code is fetched from the deployed site (nix/site.nix copies libir/ and packages/ in), so
+ * there is one copy of every module and this list cannot go stale.
+ */
 export const LIBIR_CATALOG = [
-  {
-    id: "libir/sys.ll",
-    path: "libir/sys.ll",
-    desc: "Raw Linux x86_64 syscalls + @_start entry",
-    code: `; libir/sys.ll — raw Linux x86_64 syscalls and _start entry point (zero libc).
-target triple = "x86_64-unknown-linux-gnu"
-
-declare i64 @main()
-
-define void @_start() noreturn {
-entry:
-  %rc = call i64 @main()
-  call void @sys_exit(i64 %rc)
-  unreachable
-}
-
-define i64 @sys_write(i64 %fd, ptr readonly %buf, i64 %len) {
-entry:
-  %ret = call i64 asm sideeffect "syscall",
-    "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(
-      i64 1, i64 %fd, ptr %buf, i64 %len
-    )
-  ret i64 %ret
-}
-
-define noalias ptr @sys_mmap(i64 %len) {
-entry:
-  %raw = call i64 asm sideeffect "syscall",
-    "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"(
-      i64 9, i64 0, i64 %len, i64 3, i64 34, i64 -1, i64 0
-    )
-  %ptr = inttoptr i64 %raw to ptr, !borrir.unsafe !0
-  ret ptr %ptr
-}
-
-define i64 @sys_munmap(ptr %addr, i64 %len) {
-entry:
-  %ret = call i64 asm sideeffect "syscall",
-    "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}"(
-      i64 11, ptr %addr, i64 %len
-    )
-  ret i64 %ret
-}
-
-define void @sys_exit(i64 %code) noreturn {
-entry:
-  call void asm sideeffect "syscall",
-    "{rax},{rdi},~{rcx},~{r11},~{memory}"(
-      i64 60, i64 %code
-    )
-  unreachable
-}
-
-!0 = !{!"borrir.unsafe"}`,
-  },
+  { id: "libir/sys.ll", path: "libir/sys.ll", desc: "Raw Linux x86_64 syscalls + @_start entry" },
   {
     id: "libir/alloc.ll",
     path: "libir/alloc.ll",
     desc: "Page-backed owned heap allocator (mmap / munmap)",
-    code: `; libir/alloc.ll — page-backed owned heap allocator in pure LLVM IR (no libc).
-target triple = "x86_64-unknown-linux-gnu"
-
-declare noalias ptr @sys_mmap(i64)
-declare i64 @sys_munmap(ptr, i64)
-
-define noalias ptr @libir_alloc(i64 %size) {
-entry:
-  %total = add i64 %size, 8
-  %raw = call noalias ptr @sys_mmap(i64 %total)
-  store i64 %total, ptr %raw, align 8
-  %user = getelementptr inbounds i8, ptr %raw, i64 8
-  ret ptr %user
-}
-
-define void @libir_free(ptr %p) {
-entry:
-  %hdr = getelementptr inbounds i8, ptr %p, i64 -8
-  %total = load i64, ptr %hdr, align 8
-  %rc = call i64 @sys_munmap(ptr %hdr, i64 %total)
-  ret void
-}`,
   },
   {
     id: "libir/io.ll",
     path: "libir/io.ll",
     desc: "Stdout/stderr writers and stack-buffered i64 formatter",
-    code: `; libir/io.ll — stdout/stderr printing and integer formatting in pure LLVM IR.
-target triple = "x86_64-unknown-linux-gnu"
-
-declare i64 @sys_write(i64, ptr readonly, i64)
-@libir_nl = private unnamed_addr constant [1 x i8] c"\\0A", align 1
-
-define i64 @libir_write(ptr readonly %buf, i64 %len) {
-entry:
-  %n = call i64 @sys_write(i64 1, ptr readonly %buf, i64 %len)
-  ret i64 %n
-}
-
-define void @libir_println(ptr readonly %buf, i64 %len) {
-entry:
-  %n1 = call i64 @sys_write(i64 1, ptr readonly %buf, i64 %len)
-  %n2 = call i64 @sys_write(i64 1, ptr readonly @libir_nl, i64 1)
-  ret void
-}`,
   },
   {
     id: "libir/str.ll",
     path: "libir/str.ll",
     desc: "Byte slice helpers marked nobuiltin (strlen, streq, memcpy)",
-    code: `; libir/str.ll — byte slice utilities in pure LLVM IR.
-target triple = "x86_64-unknown-linux-gnu"
-
-define i64 @libir_strlen(ptr readonly %s) nobuiltin {
-entry:
-  br label %loop
-
-loop:
-  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
-  %p = getelementptr inbounds i8, ptr %s, i64 %i
-  %ch = load i8, ptr %p, align 1
-  %is_nul = icmp eq i8 %ch, 0
-  br i1 %is_nul, label %done, label %cont
-
-cont:
-  %next = add i64 %i, 1
-  br label %loop
-
-done:
-  ret i64 %i
-}
-
-define void @libir_memcpy(ptr noalias %dst, ptr readonly %src, i64 %len) nobuiltin {
-entry:
-  br label %loop
-
-loop:
-  %i = phi i64 [ 0, %entry ], [ %next, %copy ]
-  %done = icmp eq i64 %i, %len
-  br i1 %done, label %exit, label %copy
-
-copy:
-  %ps = getelementptr inbounds i8, ptr %src, i64 %i
-  %b = load i8, ptr %ps, align 1
-  %pd = getelementptr inbounds i8, ptr %dst, i64 %i
-  store i8 %b, ptr %pd, align 1
-  %next = add i64 %i, 1
-  br label %loop
-
-exit:
-  ret void
-}`,
   },
   {
     id: "packages/ir-hash",
     path: "packages/ir-hash/src/hash.ll",
     desc: "Bitcode package: FNV-1a 64-bit hash & hex encoder",
-    code: `; packages/ir-hash/src/hash.ll — FNV-1a 64-bit hash & hex encoder (.bc package).
-target triple = "x86_64-unknown-linux-gnu"
-
-@hex_digits = private unnamed_addr constant [16 x i8] c"0123456789abcdef", align 1
-
-define i64 @ir_hash_fnv1a(ptr readonly %data, i64 %len) {
-entry:
-  br label %loop
-
-loop:
-  %i = phi i64 [ 0, %entry ], [ %next_i, %body ]
-  %h = phi i64 [ -3750763034362895579, %entry ], [ %next_h, %body ]
-  %done = icmp eq i64 %i, %len
-  br i1 %done, label %exit, label %body
-
-body:
-  %p = getelementptr inbounds i8, ptr %data, i64 %i
-  %byte = load i8, ptr %p, align 1
-  %byte64 = zext i8 %byte to i64
-  %xored = xor i64 %h, %byte64
-  %next_h = mul i64 %xored, 1099511628211
-  %next_i = add i64 %i, 1
-  br label %loop
-
-exit:
-  ret i64 %h
-}`,
   },
 ];

@@ -657,6 +657,36 @@ merge:
     }
 
     #[test]
+    fn json_result_has_the_shape_its_consumer_reads() {
+        // site/js/app.js reads these fields out of the wasm bridge; silently dropping one would
+        // leave the playground showing "undefined" rather than failing.
+        let ir = r#"
+declare noalias ptr @libir_alloc(i64)
+
+define i64 @f() {
+entry:
+  %p = call noalias ptr @libir_alloc(i64 8)
+  ret i64 0
+}
+"#;
+        let json = render_json(&check_ir("test.ll", ir, &CheckOptions::default()));
+        for key in [
+            "\"ok\":",
+            "\"error_count\":",
+            "\"diagnostics\":[",
+            "\"text\":",
+            "\"dot\":",
+            "\"graphs\":[",
+            "\"roots\":[",
+        ] {
+            assert!(json.contains(key), "missing {key} in {json}");
+        }
+        assert!(json.contains("E0007"), "leak missing from {json}");
+        // The graph is `dot`; it is not duplicated as JSON arrays.
+        assert!(!json.contains("\"blocks\":"), "{json}");
+    }
+
+    #[test]
     fn dot_node_ids_do_not_collide() {
         let ir = r#"
 define i64 @labels(i1 %c) {
