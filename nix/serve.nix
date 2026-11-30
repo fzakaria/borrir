@@ -1,6 +1,7 @@
 # `nix run .#serve -- [port]`: preview the exact built site locally.
 { pkgs, site }:
 pkgs.writeShellScriptBin "serve-site" ''
+
   exec ${pkgs.python3}/bin/python3 - "''${1:-8139}" <<'EOF'
   import http.server, os, sys, urllib.parse
 

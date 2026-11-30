@@ -29,7 +29,12 @@ jobs:
             experimental-features = nix-command flakes
 
       - name: Formatting
-        run: nix fmt -- --ci
+        # `nix fmt -- --ci` reports unformatted files and still exits 0, so its exit code is not a
+        # signal. Assert the invariant instead: the formatted content equals the checked-in
+        # content. Line endings are git's business (a checkout may be CRLF), so ignore them.
+        run: |
+          nix fmt
+          git diff --ignore-cr-at-eol --exit-code
 
       - name: Checks
         run: nix flake check -L
