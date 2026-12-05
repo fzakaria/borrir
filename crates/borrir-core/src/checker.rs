@@ -927,8 +927,8 @@ impl<'a> Analysis<'a> {
                 let Some(res) = &inst.result else { continue };
                 match &inst.kind {
                     InstKind::PtrNullCmp { ptr, eq } => {
-                        if roots.get(ptr).map(|r| r.kind) == Some(RootKind::HeapAlloc) {
-                            null_tests.insert(res.clone(), (ptr.clone(), *eq));
+                        if let Some(root) = null_tested_root(func, &roots, ptr) {
+                            null_tests.insert(res.clone(), (root, *eq));
                         }
                     }
                     InstKind::Call { callee, args, .. } => {
@@ -2219,6 +2219,32 @@ fn constant_index_path(indices: &[String]) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The heap root a NULL test of `ptr` decides: `ptr` itself, or the one root
+/// a pointer phi merges with `null` (`p = cond ? malloc(n) : NULL`).
+fn null_tested_root(
+    func: &Function,
+    roots: &BTreeMap<String, RootInfo>,
+    ptr: &str,
+) -> Option<String> {
+    if is_heap_root(roots, ptr) {
+        return Some(ptr.to_string());
+    }
+    let incoming = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .find_map(|i| match (&i.result, &i.kind) {
+            (Some(r), InstKind::Phi { incoming, .. }) if r == ptr => Some(incoming),
+            _ => None,
+        })?;
+    let mut vals = incoming
+        .iter()
+        .map(|(v, _)| v.as_str())
+        .filter(|v| *v != "null");
+    let root = vals.next()?;
+    (is_heap_root(roots, root) && vals.all(|v| v == root)).then(|| root.to_string())
 }
 
 /// State carried along the CFG edge `blk -> target`. On the NULL edge of a
