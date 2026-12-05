@@ -1001,10 +1001,8 @@ fn parse_ptr_null_cmp(rhs: &str) -> Option<InstKind> {
     let rest = rhs.strip_prefix("icmp ")?.trim_start();
     let (eq, rest) = if let Some(r) = rest.strip_prefix("eq ") {
         (true, r)
-    } else if let Some(r) = rest.strip_prefix("ne ") {
-        (false, r)
     } else {
-        return None;
+        (false, rest.strip_prefix("ne ")?)
     };
     let rest = rest.trim_start().strip_prefix("ptr ")?;
     let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
