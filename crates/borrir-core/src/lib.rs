@@ -2048,4 +2048,143 @@ entry:
         }
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
+
+    #[test]
+    fn slot_null_test_table() {
+        // Tests that a NULL test of a pointer loaded from a single-assignment stack slot decides
+        // the allocation stored in that slot, the way clang -O0 spells `if (!p)`. Each case
+        // checks one function and compares the exact list of diagnostic codes.
+        run_table(&[
+            Case {
+                description: "malloc into a slot, return on NULL, free",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = alloca ptr
+  %call = call noalias ptr @malloc(i64 8)
+  store ptr %call, ptr %p
+  %0 = load ptr, ptr %p
+  %tobool = icmp ne ptr %0, null
+  br i1 %tobool, label %use, label %out
+use:
+  %1 = load ptr, ptr %p
+  call void @free(ptr %1)
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "realloc failure through slots frees the old pointer",
+                ir: r#"
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+
+define void @grow(ptr %buf, i64 %n, ptr %out) {
+entry:
+  %buf.addr = alloca ptr
+  %out.addr = alloca ptr
+  %nb = alloca ptr
+  store ptr %buf, ptr %buf.addr
+  store ptr %out, ptr %out.addr
+  %0 = load ptr, ptr %buf.addr
+  %call = call ptr @realloc(ptr %0, i64 %n)
+  store ptr %call, ptr %nb
+  %1 = load ptr, ptr %nb
+  %tobool = icmp ne ptr %1, null
+  br i1 %tobool, label %ok, label %fail
+fail:
+  %2 = load ptr, ptr %buf.addr
+  call void @free(ptr %2)
+  br label %done
+ok:
+  %3 = load ptr, ptr %nb
+  %4 = load ptr, ptr %out.addr
+  store ptr %3, ptr %4
+  br label %done
+done:
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a leak on the non-NULL path is still found through a slot",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %p = alloca ptr
+  %call = call noalias ptr @malloc(i64 8)
+  store ptr %call, ptr %p
+  %0 = load ptr, ptr %p
+  %isnull = icmp eq ptr %0, null
+  br i1 %isnull, label %out, label %use
+use:
+  %1 = load ptr, ptr %p
+  store i8 1, ptr %1
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "a slot whose address is passed on does not decide the allocation",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare void @get(ptr)
+
+define void @f() {
+entry:
+  %p = alloca ptr
+  %call = call noalias ptr @malloc(i64 8)
+  store ptr %call, ptr %p
+  call void @get(ptr %p)
+  %0 = load ptr, ptr %p
+  %isnull = icmp eq ptr %0, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %call)
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "a derived pointer kept in a slot does not decide the allocation",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %field = alloca ptr
+  %call = call noalias ptr @malloc(i64 16)
+  %gep = getelementptr inbounds i8, ptr %call, i64 8
+  store ptr %gep, ptr %field
+  %0 = load ptr, ptr %field
+  %isnull = icmp eq ptr %0, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %call)
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+        ]);
+    }
 }
