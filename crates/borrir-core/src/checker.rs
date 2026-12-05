@@ -14,6 +14,10 @@ use crate::diag::{
 pub struct CheckOptions {
     /// Treat warnings (e.g. `inttoptr`) as errors.
     pub deny_warnings: bool,
+    /// Treat passing an owned pointer to a call parameter that may capture
+    /// it (no `nocapture`/`captures(none)`/`readonly`) as handing ownership
+    /// over, so it is not reported as leaked (E0007).
+    pub escape_on_call: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +67,10 @@ enum OwnState {
     /// Nothing is owned on this path: the allocating call has not run yet,
     /// or a NULL test showed the pointer is NULL. There is nothing to drop.
     Null,
+    /// The pointer was stored into memory that outlives the function (or,
+    /// with `escape_on_call`, handed to a capturing call): someone else
+    /// owns it now. It may still be used or freed here; it is not a leak.
+    Escaped,
     Moved {
         at: Span,
         by: String,
@@ -86,6 +94,7 @@ impl OwnState {
         match self {
             OwnState::Live => "live",
             OwnState::Null => "null",
+            OwnState::Escaped => "escaped",
             OwnState::Moved { .. } => "moved",
             OwnState::Freed { .. } => "freed",
             OwnState::MaybeMoved { .. } => "maybe-moved",
@@ -98,6 +107,9 @@ impl OwnState {
         match (a, b) {
             // NULL on one path owns nothing there: the other path decides.
             (Null, other) | (other, Null) => other.clone(),
+            // Handed off on one path: the other path decides (a leak there
+            // is still a leak).
+            (Escaped, other) | (other, Escaped) => other.clone(),
             (Live, Live) => Live,
             (Moved { at, by }, Moved { .. }) => Moved {
                 at: at.clone(),
@@ -189,6 +201,9 @@ struct CalleeSummary {
     frees_param: Option<usize>,
     param_attrs: Vec<PtrAttrs>,
 }
+
+/// Callee name prefix of every LLVM intrinsic.
+const LLVM_INTRINSIC_PREFIX: &str = "@llvm.";
 
 /// What a call does to one pointer argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +309,21 @@ impl<'a> CallSite<'a> {
         } else {
             ArgEffect::Write
         }
+    }
+
+    /// Whether the callee may keep the pointer argument after the call returns, which
+    /// `escape_on_call` treats as a hand-off. `nocapture`/`captures(none)` and `readonly` on the
+    /// argument or the parameter say the callee does not keep the pointer, and an LLVM intrinsic
+    /// never does.
+    fn may_capture(&self, idx: usize, arg: &CallArg) -> bool {
+        let param_attr = self.summary.and_then(|s| s.param_attrs.get(idx));
+        let no_capture = arg.attrs.nocapture
+            || arg.attrs.readonly
+            || param_attr
+                .map(|p| p.nocapture || p.readonly || p.shared)
+                .unwrap_or(false)
+            || self.callee.starts_with(LLVM_INTRINSIC_PREFIX);
+        !no_capture
     }
 }
 
@@ -502,8 +532,6 @@ struct Analysis<'a> {
     prov: HashMap<String, Provenance>,
     loans: BTreeMap<String, Loan>,
     use_spans: HashMap<String, Span>,
-    /// Roots whose pointer was stored into memory this frame does not own; see `build`.
-    escaped_roots: HashSet<String>,
     live_after: Vec<Vec<HashSet<String>>>,
     init_state: BTreeMap<String, OwnState>,
     in_states: Vec<Option<BTreeMap<String, OwnState>>>,
@@ -528,7 +556,7 @@ impl<'a> Analysis<'a> {
             return (Vec::new(), unchecked_graph(func));
         }
         let mut report = Report::default();
-        let analysis = Self::build(func, callees, globals, &mut report);
+        let analysis = Self::build(func, callees, globals, opts, &mut report);
         analysis.check(opts, &mut report);
         analysis.into_graph(report)
     }
@@ -539,6 +567,7 @@ impl<'a> Analysis<'a> {
         func: &'a Function,
         callees: &'a HashMap<String, CalleeSummary>,
         globals: &HashMap<String, bool>,
+        opts: &CheckOptions,
         report: &mut Report,
     ) -> Self {
         // 1. Build CFG index & edges.
@@ -843,28 +872,6 @@ impl<'a> Analysis<'a> {
             }
         }
 
-        // Roots whose pointer is stored into memory this frame does not own (unknown provenance,
-        // heap, or a caller-visible pointer). Ownership left with that memory, so these roots are
-        // no longer leaks here. Only single-assignment stack slots are followed back out of
-        // `load`, so a pointer stashed in multi-value memory is dropped from leak tracking.
-        let mut escaped_roots: HashSet<String> = HashSet::new();
-        for (val, dest) in pointer_stores(func) {
-            if !store_dest_escapes(&prov, &roots, dest) {
-                continue;
-            }
-            if let Some(vp) = prov.get(val) {
-                for r in &vp.roots {
-                    if roots
-                        .get(r)
-                        .map(|ri| ri.kind.requires_drop())
-                        .unwrap_or(false)
-                    {
-                        escaped_roots.insert(r.clone());
-                    }
-                }
-            }
-        }
-
         // NULL tests of heap roots (`%c = icmp eq ptr %p, null`), keyed by the
         // condition register, and realloc results linked to the pointer they
         // replace, so the NULL edge of a failed realloc gives the old one back.
@@ -919,6 +926,12 @@ impl<'a> Analysis<'a> {
             in_states[0] = Some(init_state.clone());
             let mut worklist: VecDeque<usize> = VecDeque::new();
             worklist.push_back(0);
+            let transfer = Transfer {
+                prov: &prov,
+                roots: &roots,
+                callees,
+                opts,
+            };
 
             let mut iter_guard = 0usize;
             while let Some(bi) = worklist.pop_front() {
@@ -930,7 +943,7 @@ impl<'a> Analysis<'a> {
                     continue;
                 };
                 for inst in &func.blocks[bi].instructions {
-                    transfer_ownership_only(inst, &prov, callees, &mut state);
+                    transfer.apply(inst, &mut state);
                 }
                 if out_states[bi].as_ref() != Some(&state) {
                     out_states[bi] = Some(state.clone());
@@ -962,7 +975,6 @@ impl<'a> Analysis<'a> {
             prov,
             loans: loans_by_reg,
             use_spans,
-            escaped_roots,
             live_after,
             init_state,
             in_states,
@@ -975,6 +987,12 @@ impl<'a> Analysis<'a> {
     fn check(&self, opts: &CheckOptions, report: &mut Report) {
         // Each rule sees the converged block-entry state and advances it with the same transfer
         // function the fixpoint used, so rule and analysis can never disagree.
+        let transfer = Transfer {
+            prov: &self.prov,
+            roots: &self.roots,
+            callees: self.callees,
+            opts,
+        };
         for (bi, blk) in self.func.blocks.iter().enumerate() {
             let mut state = self.in_states[bi]
                 .clone()
@@ -982,7 +1000,7 @@ impl<'a> Analysis<'a> {
 
             for (ii, inst) in blk.instructions.iter().enumerate() {
                 if inst.meta.unsafe_ok {
-                    transfer_ownership_only(inst, &self.prov, self.callees, &mut state);
+                    transfer.apply(inst, &mut state);
                     continue;
                 }
 
@@ -1317,8 +1335,7 @@ impl<'a> Analysis<'a> {
                             if !ri.kind.requires_drop() {
                                 continue;
                             }
-                            if returned_roots.contains(rname) || self.escaped_roots.contains(rname)
-                            {
+                            if returned_roots.contains(rname) {
                                 continue;
                             }
                             if let Some(st) = state.get(rname)
@@ -1362,7 +1379,7 @@ impl<'a> Analysis<'a> {
                 }
 
                 // Advance ownership state for this instruction.
-                transfer_ownership_only(inst, &self.prov, self.callees, &mut state);
+                transfer.apply(inst, &mut state);
             }
         }
     }
@@ -1444,52 +1461,92 @@ impl<'a> Analysis<'a> {
     }
 }
 
-fn transfer_ownership_only(
-    inst: &Instruction,
-    prov: &HashMap<String, Provenance>,
-    callees: &HashMap<String, CalleeSummary>,
-    state: &mut BTreeMap<String, OwnState>,
-) {
-    match &inst.kind {
-        InstKind::Alloca { .. } => {
-            if let Some(res) = &inst.result {
-                state.insert(res.clone(), OwnState::Live);
-            }
-        }
-        InstKind::Call {
-            callee,
-            is_asm,
-            args,
-            attrs,
-            ..
-        } => {
-            let site = CallSite::new(callee, callees, *is_asm, attrs);
-            for (arg, effect) in site.effects(args) {
-                let Some(p) = prov.get(&arg.value) else {
-                    continue;
-                };
-                let update = match effect {
-                    ArgEffect::Free => OwnState::Freed {
-                        at: inst.span.clone(),
-                        by: callee.clone(),
-                    },
-                    ArgEffect::Move => OwnState::Moved {
-                        at: inst.span.clone(),
-                        by: callee.clone(),
-                    },
-                    ArgEffect::Read | ArgEffect::Write => continue,
-                };
-                for root in &p.roots {
-                    state.insert(root.clone(), update.clone());
+/// The effect of one instruction on the ownership state, with the facts that effect is read
+/// from. The fixpoint in `Analysis::build` and the rule walk in `Analysis::check` both advance
+/// the state through `apply`, so the rules judge the state the analysis converged on.
+struct Transfer<'a> {
+    prov: &'a HashMap<String, Provenance>,
+    roots: &'a BTreeMap<String, RootInfo>,
+    callees: &'a HashMap<String, CalleeSummary>,
+    opts: &'a CheckOptions,
+}
+
+impl Transfer<'_> {
+    /// Advance `state` across `inst`.
+    fn apply(&self, inst: &Instruction, state: &mut BTreeMap<String, OwnState>) {
+        match &inst.kind {
+            InstKind::Store {
+                val,
+                val_is_ptr: true,
+                ptr,
+            } => {
+                // Stored into memory that outlives this frame: a parameter's or a
+                // global's memory, another heap object, or a pointer loaded from
+                // memory (no known root). A store into a local alloca is not.
+                if store_dest_escapes(self.prov, self.roots, ptr) {
+                    self.escape(val, state);
                 }
             }
-            if let Some(res) = &inst.result
-                && state.contains_key(res)
-            {
-                state.insert(res.clone(), OwnState::Live);
+            InstKind::Alloca { .. } => {
+                if let Some(res) = &inst.result {
+                    state.insert(res.clone(), OwnState::Live);
+                }
+            }
+            InstKind::Call {
+                callee,
+                is_asm,
+                args,
+                attrs,
+                ..
+            } => {
+                let site = CallSite::new(callee, self.callees, *is_asm, attrs);
+                for (idx, arg) in args.iter().enumerate() {
+                    if !arg.is_ptr {
+                        continue;
+                    }
+                    let update = match site.effect(idx, arg) {
+                        ArgEffect::Free => OwnState::Freed {
+                            at: inst.span.clone(),
+                            by: callee.clone(),
+                        },
+                        ArgEffect::Move => OwnState::Moved {
+                            at: inst.span.clone(),
+                            by: callee.clone(),
+                        },
+                        ArgEffect::Read | ArgEffect::Write => {
+                            // A borrow that the callee may keep is a hand-off when the
+                            // caller asked for that reading of a capturing call.
+                            if self.opts.escape_on_call && site.may_capture(idx, arg) {
+                                self.escape(&arg.value, state);
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(p) = self.prov.get(&arg.value) else {
+                        continue;
+                    };
+                    for root in &p.roots {
+                        state.insert(root.clone(), update.clone());
+                    }
+                }
+                if let Some(res) = &inst.result
+                    && state.contains_key(res)
+                {
+                    state.insert(res.clone(), OwnState::Live);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark every live root of `val` that this function must drop as handed off.
+    fn escape(&self, val: &str, state: &mut BTreeMap<String, OwnState>) {
+        let Some(p) = self.prov.get(val) else { return };
+        for r in &p.roots {
+            if requires_drop(self.roots, r) && state.get(r) == Some(&OwnState::Live) {
+                state.insert(r.clone(), OwnState::Escaped);
             }
         }
-        _ => {}
     }
 }
 
@@ -1562,7 +1619,7 @@ impl Checker<'_> {
                 continue;
             };
             match st {
-                OwnState::Live | OwnState::Null => {}
+                OwnState::Live | OwnState::Null | OwnState::Escaped => {}
                 OwnState::Moved { at, by } => {
                     report.push(
                         Diagnostic {
@@ -1829,7 +1886,7 @@ impl Checker<'_> {
                         );
                         return;
                     }
-                    OwnState::Live | OwnState::Null => {}
+                    OwnState::Live | OwnState::Null | OwnState::Escaped => {}
                 }
             }
             self.loans_before_consume(root, ptr, callee, span, report);
@@ -1953,6 +2010,15 @@ fn registers_passed_on(func: &Function) -> HashSet<&str> {
 
 fn inst_uses(inst: &Instruction, reg: &str) -> bool {
     inst.used_values().contains(&reg)
+}
+
+/// Whether `r` names a root this function has to free, move or hand off before it returns:
+/// a heap allocation the function made, or a parameter the function received ownership of.
+fn requires_drop(roots: &BTreeMap<String, RootInfo>, r: &str) -> bool {
+    roots
+        .get(r)
+        .map(|ri| ri.kind.requires_drop())
+        .unwrap_or(false)
 }
 
 /// True when a store destination can outlive this frame: a known non-stack root, or memory we

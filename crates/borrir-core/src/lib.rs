@@ -1297,4 +1297,235 @@ fail0:
             },
         ]);
     }
+
+    #[test]
+    fn escape_table() {
+        // (description, escape_on_call, ir, expected)
+        let cases: &[(&str, bool, &str, &[&str])] = &[
+            (
+                "stored into an out-parameter is handed off",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %out) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  store ptr %p, ptr %out
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "stored into a global is handed off",
+                false,
+                r#"
+@g = global ptr null
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  store ptr %p, ptr @g
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "an owned parameter stored into an out-parameter is handed off",
+                false,
+                r#"
+define void @f(ptr "borrir.own" %p, ptr %out) {
+entry:
+  store ptr %p, ptr %out
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "an owned parameter stored into a returned object goes with the object",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define ptr @f(ptr "borrir.own" %p) {
+entry:
+  %box = call noalias ptr @malloc(i64 8)
+  store ptr %p, ptr %box
+  ret ptr %box
+}
+"#,
+                &[],
+            ),
+            (
+                "stored into a field of a pointer loaded from memory is handed off",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %ctx) {
+entry:
+  %list = load ptr, ptr %ctx
+  %slot = getelementptr inbounds i8, ptr %list, i64 8
+  %p = call noalias ptr @malloc(i64 4)
+  store ptr %p, ptr %slot
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "stored into a local alloca still leaks",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %slot = alloca ptr
+  %p = call noalias ptr @malloc(i64 4)
+  store ptr %p, ptr %slot
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "handed off on one path only still leaks on the other",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %out, i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  br i1 %c, label %keep, label %drop
+keep:
+  store ptr %p, ptr %out
+  ret void
+drop:
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "use and free after the store are still checked",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(ptr %out) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  store ptr %p, ptr %out
+  call void @free(ptr %p)
+  store i32 1, ptr %p
+  ret void
+}
+"#,
+                &["E0002"],
+            ),
+            (
+                "capturing call without the option still leaks",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @list_add(ptr, ptr)
+
+define void @f(ptr %list) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  call void @list_add(ptr %list, ptr %p)
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "capturing call with the option is handed off",
+                true,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @list_add(ptr, ptr)
+
+define void @f(ptr %list) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  call void @list_add(ptr %list, ptr %p)
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "nocapture parameter is not a hand-off",
+                true,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @fill(ptr captures(none))
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  call void @fill(ptr %p)
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "readonly parameter is not a hand-off",
+                true,
+                r#"
+declare noalias ptr @malloc(i64)
+declare i64 @len(ptr readonly)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %n = call i64 @len(ptr %p)
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "LLVM intrinsics are not a hand-off",
+                true,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 4, i1 false)
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+        ];
+        let mut failed = Vec::new();
+        for (description, escape_on_call, ir, expected) in cases {
+            let opts = CheckOptions {
+                escape_on_call: *escape_on_call,
+                ..Default::default()
+            };
+            let got: Vec<&str> = check_ir("test.ll", ir, &opts)
+                .diagnostics
+                .iter()
+                .map(|d| d.code)
+                .collect();
+            if got != *expected {
+                failed.push(format!("{description}: expected {expected:?}, got {got:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
 }
