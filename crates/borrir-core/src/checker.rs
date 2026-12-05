@@ -18,9 +18,18 @@ pub struct CheckOptions {
     /// it (no `nocapture`/`captures(none)`/`readonly`) as handing ownership
     /// over, so it is not reported as leaked (E0007).
     pub escape_on_call: bool,
-    /// Treat a `readonly` pointer passed to a function that is only declared
-    /// here as read, unless the parameter is `writeonly`. A missing
-    /// `readonly` on an external C declaration is not evidence of a write.
+    /// Treat every pointer argument of a call whose callee has no body in
+    /// this module (a declaration, or a callee the module does not define,
+    /// such as an indirect call) as read, unless the call frees or moves
+    /// the argument, or the parameter or the argument is `writeonly` or
+    /// `borrir.mut`. A missing `readonly` on an external C declaration is
+    /// not evidence of a write.
+    ///
+    /// An argument that is read is exempt from the write rules, so for
+    /// those arguments a constant or `readonly` pointer is accepted (no
+    /// E0004), two of them may alias each other (no E0003), and one may
+    /// alias a live borrow (no E0006). A derived pointer that is only
+    /// passed to such calls is a shared borrow.
     pub assume_external_reads: bool,
 }
 
@@ -411,6 +420,11 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
 }
 
 /// Functions whose returned pointer is a fresh owned allocation.
+///
+/// The C++ names here and in `KNOWN_DEALLOCATORS` are the Itanium-mangled
+/// spellings for LP64 targets, where `size_t` is `unsigned long` (`m`). A
+/// target whose `size_t` is `unsigned int` (`j`) or `unsigned long long`
+/// (`y`) mangles these operators differently and is not matched.
 const KNOWN_ALLOCATORS: &[&str] = &[
     "@libir_alloc",
     "@sys_mmap",
@@ -460,7 +474,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
     let mut table = HashMap::new();
 
     // Known built-in allocators / deallocators (C, C++ and pure-IR `libir`).
-    for alloc_name in KNOWN_ALLOCATORS.iter().chain(KNOWN_REALLOCATORS) {
+    for alloc_name in KNOWN_ALLOCATORS {
         table.insert(
             alloc_name.to_string(),
             CalleeSummary {

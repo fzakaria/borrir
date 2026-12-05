@@ -62,7 +62,17 @@ USAGE:
   borrir pkg init <name>
   borrir pkg pack [dir] [-o <dir>]
   borrir pkg verify <package.bc> [--sha256 <expected>]
-  borrir pkg list [dir]"
+  borrir pkg list [dir]
+
+CHECK OPTIONS:
+  --strict                 Report warnings as errors
+  --escape-on-call         Passing an owned pointer to a parameter that may capture it hands
+                           ownership over, so the pointer is not reported as leaked (E0007)
+  --assume-external-reads  A call to a function with no body in the module only reads the pointer
+                           arguments it does not free or move, unless one is `writeonly` or
+                           `borrir.mut`. Such an argument may be a constant or `readonly` pointer
+                           (no E0004), and may alias another such argument (no E0003) or a live
+                           borrow (no E0006)"
     );
 }
 
