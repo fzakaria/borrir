@@ -1372,6 +1372,33 @@ out:
 "#,
                 expected: &["E0007", "E0007"],
             },
+            Case {
+                description: "phi of null and an allocation made before the branch still leaks",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  br i1 %c, label %a, label %b
+a:
+  br label %join
+b:
+  br label %join
+join:
+  %q = phi ptr [ %p, %a ], [ null, %b ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %p)
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
         ]);
     }
 
