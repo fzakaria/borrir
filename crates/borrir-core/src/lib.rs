@@ -1431,6 +1431,137 @@ entry:
                 &["E0002"],
             ),
             (
+                "freeing the object a buffer was stored in leaks the buffer",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define ptr @init() {
+entry:
+  %dev = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  store ptr %buf, ptr %dev
+  call void @free(ptr %dev)
+  ret ptr null
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "returning the object carries what was stored in it",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define ptr @init() {
+entry:
+  %dev = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  store ptr %buf, ptr %dev
+  ret ptr %dev
+}
+"#,
+                &[],
+            ),
+            (
+                "handing the object off carries what was stored in it",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define void @init(ptr %out) {
+entry:
+  %dev = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  %slot = getelementptr inbounds i8, ptr %dev, i64 8
+  store ptr %buf, ptr %slot
+  store ptr %dev, ptr %out
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "freeing the buffer then the object is clean",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %dev = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  store ptr %buf, ptr %dev
+  call void @free(ptr %buf)
+  call void @free(ptr %dev)
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "an object that leaks reports itself, not its contents",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %dev = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  store ptr %buf, ptr %dev
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "a capturing call borrows the object: freeing it later leaks its contents",
+                true,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @setup(ptr)
+
+define ptr @init() {
+entry:
+  %dev = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  store ptr %buf, ptr %dev
+  %r = call i32 @setup(ptr %dev)
+  call void @free(ptr %dev)
+  ret ptr null
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "freed on one path after a hand-off on the other: later use is a maybe",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(ptr %out, i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  br i1 %c, label %keep, label %drop
+keep:
+  store ptr %p, ptr %out
+  br label %join
+drop:
+  call void @free(ptr %p)
+  br label %join
+join:
+  store i32 1, ptr %p
+  ret void
+}
+"#,
+                &["E0008", "E0007"],
+            ),
+            (
                 "capturing call without the option still leaks",
                 false,
                 r#"
