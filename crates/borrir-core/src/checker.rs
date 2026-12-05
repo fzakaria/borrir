@@ -1504,6 +1504,7 @@ impl<'a> Analysis<'a> {
         }
 
         // Check for owned heap allocations leaked on return!
+        let held = held_roots(chk.state, &returned_roots);
         for (rname, ri) in &self.roots {
             if !ri.kind.requires_drop() {
                 continue;
@@ -1522,11 +1523,10 @@ impl<'a> Analysis<'a> {
             // A root stored in heap objects this function owns follows those objects: the
             // root leaks only once none of them holds it any more.
             if let OwnState::Contained { parents } = st {
-                let Some(released) = released_parents(rname, parents, &returned_roots, chk.state)
-                else {
+                if held.contains(rname.as_str()) {
                     continue;
-                };
-                secondary.extend(released);
+                }
+                secondary.extend(lost_parent_labels(rname, parents, &self.roots, chk.state));
             }
 
             // A contained root that leaks is live memory that no object holds any more.
@@ -2348,20 +2348,67 @@ fn is_heap_root(roots: &BTreeMap<String, RootInfo>, r: &str) -> bool {
     roots.get(r).map(|ri| ri.kind) == Some(RootKind::HeapAlloc)
 }
 
-/// Why `rname`, stored in the owned heap objects `parents`, leaks at a `ret`: one label per
-/// parent that a deallocator released, pointing at that call. `None` while a parent still holds
-/// `rname`: a parent that is returned, or one that is not released on this path.
-fn released_parents(
+/// The roots that an owned heap object still holds at a `ret` that returns `returned_roots`.
+/// A root is held while one of the objects the root is stored in is returned, or is not
+/// released and, when stored in objects itself, is held in turn. Objects that only hold each
+/// other are not held.
+fn held_roots<'s>(
+    state: &'s BTreeMap<String, OwnState>,
+    returned_roots: &HashSet<String>,
+) -> HashSet<&'s str> {
+    let mut held: HashSet<&str> = HashSet::new();
+
+    // Being held passes from an object to what is stored in that object, so the set grows
+    // until a pass over the roots adds none. Starting from the empty set leaves out a cycle
+    // of objects that no outside object holds.
+    loop {
+        let mut grew = false;
+        for (rname, st) in state {
+            let OwnState::Contained { parents } = st else {
+                continue;
+            };
+            if held.contains(rname.as_str()) {
+                continue;
+            }
+            let has_holder = parents.iter().any(|par| {
+                if returned_roots.contains(par) {
+                    return true;
+                }
+                match state.get(par) {
+                    // A released parent holds nothing, and a parent that is NULL on this
+                    // path was never there to hold anything.
+                    Some(OwnState::Freed { .. } | OwnState::MaybeFreed { .. } | OwnState::Null) => {
+                        false
+                    }
+                    // A parent that is stored in objects itself holds its contents while
+                    // one of those objects holds the parent.
+                    Some(OwnState::Contained { .. }) => held.contains(par.as_str()),
+                    _ => true,
+                }
+            });
+            if has_holder {
+                held.insert(rname.as_str());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    held
+}
+
+/// Why `rname`, stored in the owned heap objects `parents` and held by none of them, leaks at
+/// a `ret`: one label per parent, pointing at the call that released the parent, or at the
+/// allocation of a parent that leaks as well.
+fn lost_parent_labels(
     rname: &str,
     parents: &BTreeSet<String>,
-    returned_roots: &HashSet<String>,
+    roots: &BTreeMap<String, RootInfo>,
     state: &BTreeMap<String, OwnState>,
-) -> Option<Vec<SecondaryLabel>> {
+) -> Vec<SecondaryLabel> {
     let mut labels = Vec::new();
     for par in parents {
-        if returned_roots.contains(par) {
-            return None;
-        }
         match state.get(par) {
             Some(OwnState::Freed { at, by }) => labels.push(SecondaryLabel {
                 span: at.clone(),
@@ -2373,12 +2420,21 @@ fn released_parents(
                     "`{par}`, which holds `{rname}`, freed by `{by}` on one branch here"
                 ),
             }),
-            // A parent that is NULL on this path was never there to hold `rname`.
-            Some(OwnState::Null) => {}
-            _ => return None,
+            Some(OwnState::Contained { .. }) => {
+                let Some(parent_info) = roots.get(par) else {
+                    continue;
+                };
+                labels.push(SecondaryLabel {
+                    span: parent_info.span.clone(),
+                    message: format!("`{par}`, which holds `{rname}`, leaks as well"),
+                });
+            }
+            // The one state left for a parent that does not hold `rname` is NULL: such a
+            // parent was never there on this path, and gets no label.
+            _ => {}
         }
     }
-    Some(labels)
+    labels
 }
 
 /// Whether `r` names a root this function has to free, move or hand off before it returns:
