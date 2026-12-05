@@ -1659,4 +1659,104 @@ entry:
         }
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
+
+    #[test]
+    fn return_merge_table() {
+        run_table(&[
+            Case {
+                description: "freed on the error path, returned on the other: clean",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @setup(ptr captures(none))
+
+define ptr @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %isnull = icmp eq ptr %p, null
+  br i1 %isnull, label %out, label %init
+init:
+  %rc = call i32 @setup(ptr %p)
+  %bad = icmp ne i32 %rc, 0
+  br i1 %bad, label %fail, label %out
+fail:
+  call void @free(ptr %p)
+  br label %out
+out:
+  %r = phi ptr [ null, %entry ], [ %p, %init ], [ null, %fail ]
+  ret ptr %r
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "freeing the object on the error path leaks its buffer (single return)",
+                ir: r#"
+declare noalias ptr @calloc(i64, i64)
+declare void @free(ptr)
+declare i32 @setup(ptr captures(none))
+
+define ptr @f() {
+entry:
+  %dev = call noalias ptr @calloc(i64 1, i64 16)
+  %isnull = icmp eq ptr %dev, null
+  br i1 %isnull, label %out, label %init
+init:
+  %buf = call noalias ptr @calloc(i64 1, i64 64)
+  store ptr %buf, ptr %dev
+  %rc = call i32 @setup(ptr %dev)
+  %bad = icmp ne i32 %rc, 0
+  br i1 %bad, label %fail, label %out
+fail:
+  call void @free(ptr %dev)
+  br label %out
+out:
+  %r = phi ptr [ null, %entry ], [ %dev, %init ], [ null, %fail ]
+  ret ptr %r
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "returning a freed pointer on one edge is still found",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define ptr @f(i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %fail, label %out
+fail:
+  call void @free(ptr %p)
+  br label %out
+out:
+  %r = phi ptr [ %p, %entry ], [ %p, %fail ]
+  ret ptr %r
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "a leak on one incoming edge is still found",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define i32 @f(i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %isnull = icmp eq ptr %p, null
+  br i1 %isnull, label %out, label %work
+work:
+  store i32 1, ptr %p
+  br label %out
+out:
+  %r = phi i32 [ 1, %entry ], [ 0, %work ]
+  ret i32 %r
+}
+"#,
+                expected: &["E0007"],
+            },
+        ]);
+    }
 }

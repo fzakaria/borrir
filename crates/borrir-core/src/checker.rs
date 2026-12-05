@@ -547,6 +547,12 @@ struct Analysis<'a> {
     parents: HashMap<String, BTreeSet<String>>,
     /// The inverse of `parents`: a heap object this function owns, with the roots stored in it.
     children: HashMap<String, BTreeSet<String>>,
+    /// NULL tests of heap roots, keyed by the condition register; see `build`.
+    null_tests: HashMap<String, (String, bool)>,
+    /// Realloc results, each with the root the realloc replaces; see `build`.
+    realloc_links: HashMap<String, String>,
+    /// Predecessor block indices of each block.
+    preds: Vec<Vec<usize>>,
     live_after: Vec<Vec<HashSet<String>>>,
     init_state: BTreeMap<String, OwnState>,
     in_states: Vec<Option<BTreeMap<String, OwnState>>>,
@@ -594,10 +600,12 @@ impl<'a> Analysis<'a> {
             .collect();
         let edges = collect_cfg_edges(func);
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
         for edge in &edges {
             if let (Some(&fi), Some(&ti)) = (block_index.get(&edge.from), block_index.get(&edge.to))
             {
                 succs[fi].push(ti);
+                preds[ti].push(fi);
             }
         }
 
@@ -1015,6 +1023,9 @@ impl<'a> Analysis<'a> {
             use_spans,
             parents,
             children,
+            null_tests,
+            realloc_links,
+            preds,
             live_after,
             init_state,
             in_states,
@@ -1333,104 +1344,25 @@ impl<'a> Analysis<'a> {
                         // Record move/free events for visualization.
                     }
                     InstKind::Ret { val, is_ptr } => {
-                        let mut returned_roots: HashSet<String> = HashSet::new();
-                        if *is_ptr && let Some(v) = val {
-                            chk.readable(v, &inst.span, report);
-                            if let Some(p) = self.prov.get(v) {
-                                for r in &p.roots {
-                                    returned_roots.insert(r.clone());
-                                    if let Some(ri) = self.roots.get(r)
-                                        && ri.kind == RootKind::StackAlloca
-                                    {
-                                        report.push(
-                                            Diagnostic {
-                                                code: "E0005",
-                                                severity: Severity::Error,
-                                                function: self.func.name.clone(),
-                                                message: format!(
-                                                    "cannot return pointer `{v}` referencing local stack allocation `{r}`"
-                                                ),
-                                                primary_label: "returns dangling pointer to stack frame"
-                                                    .to_string(),
-                                                span: inst.span.clone(),
-                                                secondary: vec![SecondaryLabel {
-                                                    span: ri.span.clone(),
-                                                    message: format!(
-                                                        "`{r}` allocated on stack here; popped on return"
-                                                    ),
-                                                }],
-                                                help: Some(
-                                                    "allocate on the heap with `@libir_alloc` and return the owned pointer instead"
-                                                        .to_string(),
-                                                ),
-                                            },
-                                            &blk.label,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        // Check for owned heap allocations leaked on return!
-                        for (rname, ri) in &self.roots {
-                            if !ri.kind.requires_drop() {
-                                continue;
-                            }
-                            if returned_roots.contains(rname) {
-                                continue;
-                            }
-                            // Contained in another heap object: that object's
-                            // fate decides, unless it was released.
-                            if let Some(ps) = self.parents.get(rname)
-                                && ps.iter().any(|par| {
-                                    returned_roots.contains(par)
-                                        || !matches!(
-                                            state.get(par),
-                                            Some(
-                                                OwnState::Freed { .. }
-                                                    | OwnState::MaybeFreed { .. }
-                                                    | OwnState::Null
-                                            )
-                                        )
-                                })
-                            {
-                                continue;
-                            }
-                            if let Some(st) = state.get(rname)
-                                && matches!(
-                                    st,
-                                    OwnState::Live
-                                        | OwnState::MaybeMoved { .. }
-                                        | OwnState::MaybeFreed { .. }
-                                )
-                            {
-                                report.push(
-                                    Diagnostic {
-                                        code: "E0007",
-                                        severity: Severity::Error,
-                                        function: self.func.name.clone(),
-                                        message: format!(
-                                            "owned allocation `{rname}` leaks at function return"
-                                        ),
-                                        primary_label: format!(
-                                            "`{rname}` is still {} when returning here",
-                                            st.label()
-                                        ),
-                                        span: inst.span.clone(),
-                                        secondary: vec![SecondaryLabel {
-                                            span: ri.span.clone(),
-                                            message: format!(
-                                                "`{rname}` ({}) acquired here",
-                                                ri.kind.label()
-                                            ),
-                                        }],
-                                        help: Some(format!(
-                                            "free `{rname}` with `@libir_free(ptr {rname})` on every path before returning, or return it to transfer ownership"
-                                        )),
-                                    },
-                                    &blk.label,
-                                );
-                            }
+                        // A return block that only merges values (phis, then
+                        // `ret`) is checked once per incoming edge, with that
+                        // predecessor's state and that edge's phi value, so a
+                        // root freed on one path and returned on another is
+                        // neither "returned" nor "maybe freed" on both.
+                        for (view_val, view_state) in
+                            self.return_views(bi, ii, val.as_ref(), &state)
+                        {
+                            let view = Checker {
+                                state: &view_state,
+                                ..chk
+                            };
+                            self.check_return(
+                                &view,
+                                view_val.as_deref(),
+                                *is_ptr,
+                                &inst.span,
+                                report,
+                            );
                         }
                     }
                     _ => {}
@@ -1440,6 +1372,159 @@ impl<'a> Analysis<'a> {
                 transfer.apply(inst, &mut state);
             }
         }
+    }
+
+    /// The rules at a `ret` that returns `val`: the returned pointer must be usable and must not
+    /// point into this frame, and no root the function still has to drop may be left behind.
+    /// `chk` carries the state the `ret` is judged against, which `return_views` picks.
+    fn check_return(
+        &self,
+        chk: &Checker,
+        val: Option<&str>,
+        is_ptr: bool,
+        span: &Span,
+        report: &mut Report,
+    ) {
+        let mut returned_roots: HashSet<String> = HashSet::new();
+        if is_ptr && let Some(v) = val {
+            chk.readable(v, span, report);
+            if let Some(p) = self.prov.get(v) {
+                for r in &p.roots {
+                    returned_roots.insert(r.clone());
+                    if let Some(ri) = self.roots.get(r)
+                        && ri.kind == RootKind::StackAlloca
+                    {
+                        report.push(
+                            Diagnostic {
+                                code: "E0005",
+                                severity: Severity::Error,
+                                function: self.func.name.clone(),
+                                message: format!(
+                                    "cannot return pointer `{v}` referencing local stack allocation `{r}`"
+                                ),
+                                primary_label: "returns dangling pointer to stack frame"
+                                    .to_string(),
+                                span: span.clone(),
+                                secondary: vec![SecondaryLabel {
+                                    span: ri.span.clone(),
+                                    message: format!(
+                                        "`{r}` allocated on stack here; popped on return"
+                                    ),
+                                }],
+                                help: Some(
+                                    "allocate on the heap with `@libir_alloc` and return the owned pointer instead"
+                                        .to_string(),
+                                ),
+                            },
+                            chk.blk_label,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Check for owned heap allocations leaked on return!
+        for (rname, ri) in &self.roots {
+            if !ri.kind.requires_drop() {
+                continue;
+            }
+            if returned_roots.contains(rname) {
+                continue;
+            }
+            // Contained in another heap object: that object's
+            // fate decides, unless it was released.
+            if let Some(ps) = self.parents.get(rname)
+                && ps.iter().any(|par| {
+                    returned_roots.contains(par)
+                        || !matches!(
+                            chk.state.get(par),
+                            Some(
+                                OwnState::Freed { .. }
+                                    | OwnState::MaybeFreed { .. }
+                                    | OwnState::Null
+                            )
+                        )
+                })
+            {
+                continue;
+            }
+            if let Some(st) = chk.state.get(rname)
+                && matches!(
+                    st,
+                    OwnState::Live | OwnState::MaybeMoved { .. } | OwnState::MaybeFreed { .. }
+                )
+            {
+                report.push(
+                    Diagnostic {
+                        code: "E0007",
+                        severity: Severity::Error,
+                        function: self.func.name.clone(),
+                        message: format!(
+                            "owned allocation `{rname}` leaks at function return"
+                        ),
+                        primary_label: format!(
+                            "`{rname}` is still {} when returning here",
+                            st.label()
+                        ),
+                        span: span.clone(),
+                        secondary: vec![SecondaryLabel {
+                            span: ri.span.clone(),
+                            message: format!(
+                                "`{rname}` ({}) acquired here",
+                                ri.kind.label()
+                            ),
+                        }],
+                        help: Some(format!(
+                            "free `{rname}` with `@libir_free(ptr {rname})` on every path before returning, or return it to transfer ownership"
+                        )),
+                    },
+                    chk.blk_label,
+                );
+            }
+        }
+    }
+
+    /// The (returned value, state) pairs to check the `ret` at instruction `ii` of block `bi`
+    /// against: one per incoming edge when only phis precede the `ret` in its block, else the
+    /// merged state as is.
+    fn return_views(
+        &self,
+        bi: usize,
+        ii: usize,
+        val: Option<&String>,
+        state: &BTreeMap<String, OwnState>,
+    ) -> Vec<(Option<String>, BTreeMap<String, OwnState>)> {
+        let merged = || vec![(val.cloned(), state.clone())];
+        let blk = &self.func.blocks[bi];
+        let only_phis = blk.instructions[..ii]
+            .iter()
+            .all(|i| matches!(i.kind, InstKind::Phi { .. }));
+        if !only_phis || self.preds[bi].is_empty() {
+            return merged();
+        }
+        let mut views = Vec::new();
+        for &pi in &self.preds[bi] {
+            let Some(out) = &self.out_states[pi] else {
+                continue;
+            };
+            let pred = &self.func.blocks[pi];
+            let edge =
+                refine_null_edge(pred, &blk.label, &self.null_tests, &self.realloc_links, out);
+            let v = val.map(|v| {
+                blk.instructions[..ii]
+                    .iter()
+                    .find_map(|i| match (&i.result, &i.kind) {
+                        (Some(r), InstKind::Phi { incoming, .. }) if r == v => incoming
+                            .iter()
+                            .find(|(_, l)| *l == pred.label)
+                            .map(|(x, _)| x.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| v.clone())
+            });
+            views.push((v, edge));
+        }
+        if views.is_empty() { merged() } else { views }
     }
 
     /// Dismantle the analysis and its report into the renderable result.
