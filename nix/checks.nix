@@ -20,7 +20,8 @@ in
 
     # Each fixture states its diagnostics in its own header comment, so the gate asserts exactly
     # that set: a missing code and an extra one are both failures. Asserting "at least E0008" let
-    # branch-free.ll and mutable-alias.ll drift away from their headers unnoticed.
+    # branch-free.ll and mutable-alias.ll drift away from their headers unnoticed. A code counts as
+    # reported under either severity, because W0001 prints as `warning[W0001]` without --strict.
     check_bug() {
       local file="$1"
       local expected="$2"
@@ -30,7 +31,7 @@ in
         exit 1
       fi
       for code in $expected; do
-        if ! echo "$diag_out" | grep -q "error\[$code\]"; then
+        if ! echo "$diag_out" | grep -Eq "(error|warning)\[$code\]"; then
           echo "FAIL: $file did not report $code"
           echo "$diag_out"
           exit 1
@@ -40,7 +41,7 @@ in
         case " $expected " in
           *" $code "*) continue ;;
         esac
-        if echo "$diag_out" | grep -q "error\[$code\]"; then
+        if echo "$diag_out" | grep -Eq "(error|warning)\[$code\]"; then
           echo "FAIL: $file reports $code, which its header does not claim"
           echo "$diag_out"
           exit 1
