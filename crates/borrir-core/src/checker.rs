@@ -824,6 +824,33 @@ impl<'a> Analysis<'a> {
             }
         }
 
+        // A pointer loaded from a followed slot is an exact copy of the one register that slot
+        // receives. `slot_copies` maps the result of each such load to that register.
+        let mut slot_copies: HashMap<&str, &str> = HashMap::new();
+        for inst in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let (
+                Some(res),
+                InstKind::Load {
+                    ptr,
+                    loads_ptr: true,
+                },
+            ) = (&inst.result, &inst.kind)
+            else {
+                continue;
+            };
+            let is_stack_slot = roots
+                .get(ptr)
+                .map(|ri| ri.kind == RootKind::StackAlloca)
+                .unwrap_or(false);
+            let is_private = !passed_on.contains(ptr.as_str());
+            if let Some(Some(v)) = unique_slot_value.get(ptr)
+                && is_stack_slot
+                && is_private
+            {
+                slot_copies.insert(res.as_str(), v.as_str());
+            }
+        }
+
         // Propagate derived provenance to a fixed point (handles GEP, bitcast, select, phi).
         // A chain of dependencies can be as deep as the instruction count (e.g. a long chain of
         // loop-carried `phi`s), so bound the iteration by program size instead of a fixed 8.
@@ -839,21 +866,10 @@ impl<'a> Analysis<'a> {
                     let Some(res) = &inst.result else { continue };
                     let derived = match &inst.kind {
                         InstKind::Load {
-                            ptr,
-                            loads_ptr: true,
-                        } => {
-                            let is_stack_slot = roots
-                                .get(ptr)
-                                .map(|ri| ri.kind == RootKind::StackAlloca)
-                                .unwrap_or(false);
-                            let is_private = !passed_on.contains(ptr.as_str());
-                            match unique_slot_value.get(ptr) {
-                                Some(Some(v)) if is_stack_slot && is_private => {
-                                    prov.get(v).cloned()
-                                }
-                                _ => None,
-                            }
-                        }
+                            loads_ptr: true, ..
+                        } => slot_copies
+                            .get(res.as_str())
+                            .and_then(|v| prov.get(*v).cloned()),
                         InstKind::GetElementPtr { base, indices } => prov.get(base).map(|p| {
                             let mut np = p.clone();
                             if inst.meta.shared || inst.meta.readonly {
@@ -974,6 +990,8 @@ impl<'a> Analysis<'a> {
         // NULL tests of heap roots (`%c = icmp eq ptr %p, null`), keyed by the
         // condition register, and realloc results linked to the pointer they
         // replace, so the NULL edge of a failed realloc gives the old one back.
+        // A NULL test of a pointer loaded from a followed slot tests the register
+        // that slot holds, which is how clang -O0 spells `if (!p)`.
         let mut null_tests: HashMap<String, (String, bool)> = HashMap::new();
         let mut realloc_links: HashMap<String, String> = HashMap::new();
         for blk in &func.blocks {
@@ -981,8 +999,9 @@ impl<'a> Analysis<'a> {
                 let Some(res) = &inst.result else { continue };
                 match &inst.kind {
                     InstKind::PtrNullCmp { ptr, eq } => {
+                        let tested = copied_register(&slot_copies, ptr);
                         if let Some(root) =
-                            null_tested_root(func, &roots, &block_index, &succs, ptr)
+                            null_tested_root(func, &roots, &block_index, &succs, tested)
                         {
                             null_tests.insert(res.clone(), (root, *eq));
                         }
@@ -2382,6 +2401,23 @@ fn constant_index_path(indices: &[String]) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The register that `reg` is an exact copy of: `reg` itself, or, when `reg` is loaded from a
+/// followed stack slot, the register that slot holds, looked up again through `slot_copies`
+/// while that register is such a load too.
+fn copied_register<'a>(slot_copies: &HashMap<&'a str, &'a str>, reg: &'a str) -> &'a str {
+    let mut cur = reg;
+
+    // A chain of copies visits each load at most once, so a longer walk is a cycle of slots
+    // that only hold each other's loads. The walk then ends on a load, which decides nothing.
+    for _ in 0..slot_copies.len() {
+        let Some(&source) = slot_copies.get(cur) else {
+            break;
+        };
+        cur = source;
+    }
+    cur
 }
 
 /// Spelling of the null pointer constant as an instruction operand.
