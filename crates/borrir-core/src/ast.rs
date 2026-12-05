@@ -46,14 +46,17 @@ impl Span {
 
 /// Ownership / aliasing attributes extracted from LLVM IR parameters, returns, or metadata.
 ///
-/// LLVM attributes this checker has no rule for (`writeonly`, `noundef`, `align`, ...) are
-/// recognized as tokens and ignored, so they are not carried here.
+/// LLVM attributes this checker has no rule for (`noundef`, `align`, ...) are recognized as
+/// tokens and ignored, so they are not carried here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PtrAttrs {
     /// Marks an allocator only on a *return* type (`noalias ptr`). On parameters and call
     /// arguments it is accepted and ignored — a mutable borrow is already the default there.
     pub noalias: bool,
     pub readonly: bool,
+    /// The callee only writes through the pointer. Read only by
+    /// `CheckOptions::assume_external_reads`, which this attribute overrides.
+    pub writeonly: bool,
     /// The callee does not keep the pointer after the call returns (`nocapture`, or
     /// `captures(none)` as LLVM 21 spells it). Read only by `CheckOptions::escape_on_call`.
     pub nocapture: bool,

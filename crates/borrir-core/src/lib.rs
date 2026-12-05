@@ -1836,4 +1836,128 @@ out:
             },
         ]);
     }
+
+    #[test]
+    fn noise_table() {
+        // (description, assume_external_reads, ir, expected)
+        let cases: &[(&str, bool, &str, &[&str])] = &[
+            (
+                "field borrows through an element borrow are reborrows",
+                false,
+                r#"
+%struct.ev = type { i64, i64, i32 }
+
+define void @f(ptr %a, i64 %i) {
+entry:
+  %e = getelementptr inbounds %struct.ev, ptr %a, i64 %i
+  %x = getelementptr inbounds %struct.ev, ptr %e, i32 0, i32 2
+  store i32 1, ptr %x
+  %e2 = getelementptr inbounds %struct.ev, ptr %a, i64 %i
+  %y = getelementptr inbounds %struct.ev, ptr %e2, i32 0, i32 1
+  store i64 0, ptr %y
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "two live borrows of the same field still conflict",
+                false,
+                r#"
+%struct.ev = type { i64, i64, i32 }
+
+define i64 @f(ptr %a) {
+entry:
+  %r = getelementptr inbounds %struct.ev, ptr %a, i32 0, i32 1
+  %w = getelementptr inbounds %struct.ev, ptr %a, i32 0, i32 1
+  store i64 0, ptr %w
+  %v = load i64, ptr %r
+  ret i64 %v
+}
+"#,
+                &["E0003", "E0006"],
+            ),
+            (
+                "constant passed to an external declaration is read",
+                true,
+                r#"
+@.str = private unnamed_addr constant [4 x i8] c"ctx\00"
+declare void @__assert_fail(ptr, ptr, i32, ptr)
+
+define void @f() {
+entry:
+  call void @__assert_fail(ptr @.str, ptr @.str, i32 1, ptr @.str)
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "without the option a constant to a non-readonly param is E0004",
+                false,
+                r#"
+@.str = private unnamed_addr constant [4 x i8] c"ctx\00"
+declare void @log(ptr)
+
+define void @f() {
+entry:
+  call void @log(ptr @.str)
+  ret void
+}
+"#,
+                &["E0004"],
+            ),
+            (
+                "constant passed to a writeonly parameter",
+                true,
+                r#"
+@.str = private unnamed_addr constant [4 x i8] c"ctx\00"
+declare void @fill(ptr writeonly)
+
+define void @f() {
+entry:
+  call void @fill(ptr @.str)
+  ret void
+}
+"#,
+                &["E0004"],
+            ),
+            (
+                "constant passed to a defined function that writes it",
+                true,
+                r#"
+@.str = private unnamed_addr constant [4 x i8] c"ctx\00"
+
+define void @w(ptr %d) {
+entry:
+  store i8 0, ptr %d
+  ret void
+}
+
+define void @f() {
+entry:
+  call void @w(ptr @.str)
+  ret void
+}
+"#,
+                &["E0004"],
+            ),
+        ];
+        let mut failed = Vec::new();
+        for (description, assume_external_reads, ir, expected) in cases {
+            let opts = CheckOptions {
+                assume_external_reads: *assume_external_reads,
+                ..Default::default()
+            };
+            let got: Vec<_> = check_ir("test.ll", ir, &opts)
+                .diagnostics
+                .iter()
+                .map(|d| d.code)
+                .collect();
+            if got != *expected {
+                failed.push(format!("{description}: expected {expected:?}, got {got:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
 }
