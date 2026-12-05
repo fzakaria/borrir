@@ -512,6 +512,61 @@ entry:
     }
 
     #[test]
+    fn does_not_follow_a_slot_whose_address_is_passed_on() {
+        // A slot handed to a callee can be overwritten there, so a load after the call must not
+        // inherit the provenance of the one pointer this function stored. The IR is clang's
+        // shape for `free(p); refill(&p); *p = 1; free(p);` and must check cleanly.
+        let refilled = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @libir_free(ptr)
+declare void @refill(ptr)
+
+define void @refilled() {
+entry:
+  %slot = alloca ptr
+  %p = call noalias ptr @libir_alloc(i64 8)
+  store ptr %p, ptr %slot
+  call void @libir_free(ptr %p)
+  call void @refill(ptr %slot)
+  %q = load ptr, ptr %slot
+  store i8 1, ptr %q
+  %r = load ptr, ptr %slot
+  call void @libir_free(ptr %r)
+  ret void
+}
+"#;
+        assert!(
+            codes(refilled).is_empty(),
+            "expected ok, got {:?}",
+            codes(refilled)
+        );
+
+        // Lifetime markers take the slot's address without touching the stored pointer, so
+        // clang's optimized output keeps following the slot.
+        let marked = r#"
+declare noalias ptr @libir_alloc(i64)
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+
+define ptr @marked() {
+entry:
+  %slot = alloca ptr
+  call void @llvm.lifetime.start.p0(i64 8, ptr %slot)
+  %p = call noalias ptr @libir_alloc(i64 8)
+  store ptr %p, ptr %slot
+  %q = load ptr, ptr %slot
+  call void @llvm.lifetime.end.p0(i64 8, ptr %slot)
+  ret ptr %q
+}
+"#;
+        assert!(
+            codes(marked).is_empty(),
+            "expected ok, got {:?}",
+            codes(marked)
+        );
+    }
+
+    #[test]
     fn catches_stack_escape_into_unknown_memory() {
         let ir = r#"
 @g = global ptr null
