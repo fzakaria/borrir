@@ -55,7 +55,7 @@ fn print_usage() {
         "borrir {VERSION} — Borrow checker, zero-libc LLVM IR toolchain, and bitcode package manager
 
 USAGE:
-  borrir check <file.ll|file.bc|dir>... [--format text|json|dot] [--strict] [--escape-on-call] [--no-color]
+  borrir check <file.ll|file.bc|dir>... [--format text|json|dot] [--strict] [--escape-on-call] [--assume-external-reads] [--no-color]
   borrir graph <file.ll|file.bc>
   borrir build [dir] [-o <output>] [--opt 0|1|2|3] [--emit-bc] [--no-check] [--update-lock]
   borrir run   [dir] [--opt 0|1|2|3] [-- <args...>]
@@ -124,6 +124,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let mut format = "text".to_string();
     let mut strict = false;
     let mut escape_on_call = false;
+    let mut assume_external_reads = false;
     let mut color = std::io::stdout().is_terminal();
 
     let parsed = ParsedArgs::parse(args, &["--format", "-f"])?;
@@ -132,6 +133,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             "--format" | "-f" => format = value.unwrap_or_default().to_string(),
             "--strict" => strict = true,
             "--escape-on-call" => escape_on_call = true,
+            "--assume-external-reads" => assume_external_reads = true,
             "--no-color" => color = false,
             "--color" => color = true,
             other => return Err(format!("unknown option `{other}`")),
@@ -154,6 +156,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let opts = CheckOptions {
         deny_warnings: strict,
         escape_on_call,
+        assume_external_reads,
     };
     let mut any_error = false;
     for path in files {

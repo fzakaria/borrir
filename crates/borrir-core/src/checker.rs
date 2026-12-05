@@ -18,6 +18,10 @@ pub struct CheckOptions {
     /// it (no `nocapture`/`captures(none)`/`readonly`) as handing ownership
     /// over, so it is not reported as leaked (E0007).
     pub escape_on_call: bool,
+    /// Treat a `readonly` pointer passed to a function that is only declared
+    /// here as read, unless the parameter is `writeonly`. A missing
+    /// `readonly` on an external C declaration is not evidence of a write.
+    pub assume_external_reads: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +214,8 @@ struct CalleeSummary {
     ret_is_alloc: bool,
     frees_param: Option<usize>,
     param_attrs: Vec<PtrAttrs>,
+    /// Defined in this module (function-attrs has seen its body).
+    has_body: bool,
 }
 
 /// Callee name prefix of every LLVM intrinsic.
@@ -255,6 +261,7 @@ struct CallSite<'a> {
     summary: Option<&'a CalleeSummary>,
     is_asm: bool,
     attrs: &'a PtrAttrs,
+    opts: &'a CheckOptions,
 }
 
 impl<'a> CallSite<'a> {
@@ -263,12 +270,14 @@ impl<'a> CallSite<'a> {
         callees: &'a HashMap<String, CalleeSummary>,
         is_asm: bool,
         attrs: &'a PtrAttrs,
+        opts: &'a CheckOptions,
     ) -> Self {
         Self {
             callee,
             summary: callees.get(callee),
             is_asm,
             attrs,
+            opts,
         }
     }
 
@@ -290,6 +299,9 @@ impl<'a> CallSite<'a> {
     /// Precedence is free > move > explicit `\"borrir.mut\"` > `readonly` > mutable borrow,
     /// which keeps a consume from also being reported as an alias, and lets an explicit
     /// `borrir.mut` override a stray `readonly` on the same argument.
+    ///
+    /// `assume_external_reads` adds one more source of `readonly`: an argument of a callee
+    /// with no body in the module, unless the argument or the parameter is `writeonly`.
     fn effect(&self, idx: usize, arg: &CallArg) -> ArgEffect {
         let param_attr = self.summary.and_then(|s| s.param_attrs.get(idx));
         let is_free = self.summary.and_then(|s| s.frees_param) == Some(idx)
@@ -313,7 +325,11 @@ impl<'a> CallSite<'a> {
                 || param_attr.map(|p| p.readonly || p.shared).unwrap_or(false)
                 || (self.callee.starts_with("@llvm.memcpy") && idx == 1)
                 || (self.callee.starts_with("@llvm.memmove") && idx == 1)
-                || self.is_asm);
+                || self.is_asm
+                || (self.opts.assume_external_reads
+                    && !self.summary.map(|s| s.has_body).unwrap_or(false)
+                    && !arg.attrs.writeonly
+                    && !param_attr.map(|p| p.writeonly).unwrap_or(false)));
         if is_readonly {
             ArgEffect::Read
         } else {
@@ -426,6 +442,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
                 ret_is_alloc: true,
                 frees_param: None,
                 param_attrs: Vec::new(),
+                has_body: false,
             },
         );
     }
@@ -440,6 +457,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
                     moves: true,
                     ..Default::default()
                 }],
+                has_body: false,
             },
         );
     }
@@ -457,11 +475,12 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
                     moves: true,
                     ..Default::default()
                 }],
+                has_body: false,
             },
         );
     }
 
-    let register = |table: &mut HashMap<String, CalleeSummary>, decl: &FunctionDecl| {
+    let register = |table: &mut HashMap<String, CalleeSummary>, decl: &FunctionDecl, has_body| {
         let existing = table.get(&decl.name).cloned().unwrap_or_default();
         let ret_is_alloc = existing.ret_is_alloc
             || (decl.ret_is_ptr
@@ -476,12 +495,13 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
                 ret_is_alloc,
                 frees_param,
                 param_attrs,
+                has_body,
             },
         );
     };
 
     for d in &module.decls {
-        register(&mut table, d);
+        register(&mut table, d, false);
     }
     for f in &module.functions {
         let decl = FunctionDecl {
@@ -491,7 +511,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
             params: f.params.clone(),
             span: f.span.clone(),
         };
-        register(&mut table, &decl);
+        register(&mut table, &decl, true);
     }
 
     table
@@ -541,6 +561,8 @@ struct Analysis<'a> {
     roots: BTreeMap<String, RootInfo>,
     prov: HashMap<String, Provenance>,
     loans: BTreeMap<String, Loan>,
+    /// GEP / bitcast result -> the pointer it was derived from.
+    derived_from: HashMap<&'a str, &'a str>,
     use_spans: HashMap<String, Span>,
     /// Roots stored into a heap object this function owns, keyed by the stored root, with the
     /// heap objects that hold it; see `build`.
@@ -617,6 +639,26 @@ impl<'a> Analysis<'a> {
         let mut prov: HashMap<String, Provenance> = HashMap::new();
         // BTreeMap keeps loan iteration order stable across runs (diagnostics must be deterministic).
         let mut loans_by_reg: BTreeMap<String, Loan> = BTreeMap::new();
+        // GEP / bitcast result -> the pointer it was derived from.
+        let derived_from: HashMap<&str, &str> = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| match (&i.result, &i.kind) {
+                (Some(r), InstKind::GetElementPtr { base, .. }) => {
+                    Some((r.as_str(), base.as_str()))
+                }
+                (
+                    Some(r),
+                    InstKind::BitCast {
+                        src,
+                        dst_is_ptr: true,
+                        ..
+                    },
+                ) => Some((r.as_str(), src.as_str())),
+                _ => None,
+            })
+            .collect();
         let mut use_spans: HashMap<String, Span> = HashMap::new();
 
         for (gname, &is_const) in globals {
@@ -847,7 +889,7 @@ impl<'a> Analysis<'a> {
                         attrs,
                         ..
                     } => {
-                        let site = CallSite::new(callee, callees, *is_asm, attrs);
+                        let site = CallSite::new(callee, callees, *is_asm, attrs, opts);
                         for (arg, effect) in site.effects(args) {
                             if effect.mutates() {
                                 mutated_regs.insert(arg.value.clone());
@@ -1020,6 +1062,7 @@ impl<'a> Analysis<'a> {
             roots,
             prov,
             loans: loans_by_reg,
+            derived_from,
             use_spans,
             parents,
             children,
@@ -1167,7 +1210,9 @@ impl<'a> Analysis<'a> {
                             && let Some(loan) = self.loans.get(res)
                         {
                             // Check against active loans on the same root!
-                            if let Some(conflict) = find_conflicting_loan(&active_loans, loan) {
+                            if let Some(conflict) =
+                                find_conflicting_loan(&active_loans, loan, &self.derived_from)
+                            {
                                 let use_sp = self
                                     .use_spans
                                     .get(&conflict.borrower)
@@ -1241,7 +1286,7 @@ impl<'a> Analysis<'a> {
                         attrs,
                         ..
                     } => {
-                        let site = CallSite::new(callee, self.callees, *is_asm, attrs);
+                        let site = CallSite::new(callee, self.callees, *is_asm, attrs, opts);
                         // 5a. Check each pointer argument for validity + mutability + active loans.
                         let mut arg_uses: Vec<ArgUse> = Vec::new();
 
@@ -1653,7 +1698,7 @@ impl Transfer<'_> {
                 attrs,
                 ..
             } => {
-                let site = CallSite::new(callee, self.callees, *is_asm, attrs);
+                let site = CallSite::new(callee, self.callees, *is_asm, attrs, self.opts);
                 for (idx, arg) in args.iter().enumerate() {
                     if !arg.is_ptr {
                         continue;
@@ -2110,9 +2155,18 @@ impl Checker<'_> {
     }
 }
 
-fn find_conflicting_loan<'a>(active: &'a [Loan], new_loan: &Loan) -> Option<&'a Loan> {
+fn find_conflicting_loan<'a>(
+    active: &'a [Loan],
+    new_loan: &Loan,
+    derived_from: &HashMap<&str, &str>,
+) -> Option<&'a Loan> {
     active.iter().find(|existing| {
         if existing.root != new_loan.root || existing.borrower == new_loan.borrower {
+            return false;
+        }
+        // `%f = gep %e, 0, 2` reborrows through `%e`; it does not conflict
+        // with the borrow it is derived from.
+        if is_derived_from(derived_from, &new_loan.borrower, &existing.borrower) {
             return false;
         }
         // Disjoint constant struct/array field borrows do not alias.
@@ -2205,6 +2259,18 @@ fn store_dest_escapes(
             })
         })
         .unwrap_or(true)
+}
+
+fn is_derived_from(derived_from: &HashMap<&str, &str>, reg: &str, ancestor: &str) -> bool {
+    let mut cur = reg;
+    for _ in 0..64 {
+        match derived_from.get(cur) {
+            Some(&base) if base == ancestor => return true,
+            Some(&base) => cur = base,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn constant_index_path(indices: &[String]) -> Option<String> {
