@@ -2288,4 +2288,99 @@ ok:
             },
         ]);
     }
+
+    #[test]
+    fn containment_chain_table() {
+        // Tests that an object stored in another owned object counts as held only while a
+        // chain of holders ends at an object the function keeps or returns. Each case checks
+        // one function and compares the exact list of diagnostic codes.
+        run_table(&[
+            Case {
+                description: "two objects that only hold each other both leak",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %a = call noalias ptr @malloc(i64 16)
+  %b = call noalias ptr @malloc(i64 16)
+  store ptr %b, ptr %a
+  store ptr %a, ptr %b
+  ret void
+}
+"#,
+                expected: &["E0007", "E0007"],
+            },
+            Case {
+                description: "two objects that hold each other go with a returned member",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define ptr @f() {
+entry:
+  %a = call noalias ptr @malloc(i64 16)
+  %b = call noalias ptr @malloc(i64 16)
+  store ptr %b, ptr %a
+  store ptr %a, ptr %b
+  ret ptr %a
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "two objects that hold each other go with a returned holder",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define ptr @f() {
+entry:
+  %a = call noalias ptr @malloc(i64 16)
+  %b = call noalias ptr @malloc(i64 16)
+  %c = call noalias ptr @malloc(i64 16)
+  store ptr %b, ptr %a
+  store ptr %a, ptr %b
+  store ptr %a, ptr %c
+  ret ptr %c
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "an object held only by a leaked object leaks with that object",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %a = call noalias ptr @malloc(i64 16)
+  %b = call noalias ptr @malloc(i64 16)
+  %c = call noalias ptr @malloc(i64 16)
+  store ptr %a, ptr %b
+  store ptr %b, ptr %c
+  call void @free(ptr %c)
+  ret void
+}
+"#,
+                expected: &["E0007", "E0007"],
+            },
+            Case {
+                description: "an owned object that is never freed is reported without its contents",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %a = call noalias ptr @malloc(i64 16)
+  %b = call noalias ptr @malloc(i64 16)
+  %c = call noalias ptr @malloc(i64 16)
+  store ptr %a, ptr %b
+  store ptr %b, ptr %c
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+        ]);
+    }
 }
