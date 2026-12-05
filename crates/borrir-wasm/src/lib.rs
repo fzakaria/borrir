@@ -48,6 +48,7 @@ pub extern "C" fn borrir_check_json(src_ptr: *const u8, src_len: usize, strict: 
 
     let opts = CheckOptions {
         deny_warnings: strict != 0,
+        ..Default::default()
     };
     let res = check_ir("playground.ll", input, &opts);
     let json = render_json(&res);

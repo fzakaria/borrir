@@ -425,6 +425,7 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
         match tok.as_str() {
             "noalias" => attrs.noalias = true,
             "readonly" | "readnone" => attrs.readonly = true,
+            "nocapture" | "captures(none)" => attrs.nocapture = true,
             "\"borrir.own\"" | "!borrir.own" => attrs.owned = true,
             "\"borrir.move\"" | "!borrir.move" => attrs.moves = true,
             "\"borrir.free\"" | "!borrir.free" => attrs.frees = true,
@@ -438,8 +439,8 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
             }
             "\"borrir.mut\"" | "!borrir.mut" => attrs.mutable = true,
             "\"borrir.unsafe\"" | "!borrir.unsafe" => attrs.unsafe_ok = true,
-            // Any other LLVM attribute or metadata reference (`writeonly`, `nocapture`,
-            // `noundef`, `captures(none)`, `!dbg` ...) needs no rule and is ignored.
+            // Any other LLVM attribute or metadata reference (`writeonly`, `noundef`, `!dbg`
+            // ...) needs no rule and is ignored.
             _ => {}
         }
     }
