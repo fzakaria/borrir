@@ -969,7 +969,9 @@ impl<'a> Analysis<'a> {
                 let Some(res) = &inst.result else { continue };
                 match &inst.kind {
                     InstKind::PtrNullCmp { ptr, eq } => {
-                        if let Some(root) = null_tested_root(func, &roots, ptr) {
+                        if let Some(root) =
+                            null_tested_root(func, &roots, &block_index, &succs, ptr)
+                        {
                             null_tests.insert(res.clone(), (root, *eq));
                         }
                     }
@@ -2287,16 +2289,24 @@ fn constant_index_path(indices: &[String]) -> Option<String> {
     }
 }
 
+/// Spelling of the null pointer constant as an instruction operand.
+const NULL_OPERAND: &str = "null";
+
 /// The heap root a NULL test of `ptr` decides: `ptr` itself, or the one root
 /// a pointer phi merges with `null` (`p = cond ? malloc(n) : NULL`).
 fn null_tested_root(
     func: &Function,
     roots: &BTreeMap<String, RootInfo>,
+    block_index: &HashMap<String, usize>,
+    succs: &[Vec<usize>],
     ptr: &str,
 ) -> Option<String> {
     if is_heap_root(roots, ptr) {
         return Some(ptr.to_string());
     }
+
+    // Find the phi that defines `ptr` and the one root its non-null incoming
+    // values name.
     let incoming = func
         .blocks
         .iter()
@@ -2308,9 +2318,52 @@ fn null_tested_root(
     let mut vals = incoming
         .iter()
         .map(|(v, _)| v.as_str())
-        .filter(|v| *v != "null");
+        .filter(|v| *v != NULL_OPERAND);
     let root = vals.next()?;
-    (is_heap_root(roots, root) && vals.all(|v| v == root)).then(|| root.to_string())
+    if !is_heap_root(roots, root) || !vals.all(|v| v == root) {
+        return None;
+    }
+
+    // A null phi says the root owns nothing only when the allocating call
+    // cannot have run before an edge that feeds the phi a literal `null`.
+    // `m = malloc(n); p = c ? m : NULL; if (!p) return;` still owns `m` on
+    // the `NULL` edge, so that phi decides nothing about `m`.
+    let alloc_block = func.blocks.iter().position(|b| {
+        b.instructions
+            .iter()
+            .any(|i| i.result.as_deref() == Some(root))
+    })?;
+    let after_alloc = blocks_reachable_from(alloc_block, succs);
+    let null_edge_after_alloc =
+        incoming
+            .iter()
+            .filter(|(v, _)| v == NULL_OPERAND)
+            .any(|(_, label)| {
+                block_index
+                    .get(label)
+                    .map(|bi| after_alloc.contains(bi))
+                    .unwrap_or(true)
+            });
+    if null_edge_after_alloc {
+        return None;
+    }
+
+    Some(root.to_string())
+}
+
+/// Indices of the blocks control can be in once it has entered block `start`:
+/// `start` itself and every block reachable from `start` along CFG edges.
+fn blocks_reachable_from(start: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
+    let mut seen = HashSet::from([start]);
+    let mut work = vec![start];
+    while let Some(bi) = work.pop() {
+        for &si in &succs[bi] {
+            if seen.insert(si) {
+                work.push(si);
+            }
+        }
+    }
+    seen
 }
 
 /// State carried along the CFG edge `blk -> target`. On the NULL edge of a
