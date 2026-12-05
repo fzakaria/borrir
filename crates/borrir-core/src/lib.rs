@@ -1926,6 +1926,32 @@ out:
     }
 
     #[test]
+    fn reports_possible_double_free_through_select() {
+        // `%a` is freed on one branch, and `%p` selects between `%a` and the live `%b`. Freeing
+        // `%p` may free `%a` a second time, so the check must report E0002 even though another
+        // root of `%p` is live. Runs the checker on the IR and compares the diagnostic codes.
+        let ir = r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  %b = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %t, label %j
+t:
+  call void @free(ptr %a)
+  br label %j
+j:
+  %p = select i1 %d, ptr %a, ptr %b
+  call void @free(ptr %p)
+  ret void
+}
+"#;
+        assert_eq!(codes(ir), vec!["E0002"]);
+    }
+
+    #[test]
     fn noise_table() {
         // (description, assume_external_reads, ir, expected)
         let cases: &[(&str, bool, &str, &[&str])] = &[
