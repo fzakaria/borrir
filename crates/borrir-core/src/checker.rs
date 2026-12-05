@@ -605,6 +605,12 @@ impl<'a> Analysis<'a> {
         // provenance back out of `load` (single-assignment slot). Slots reused for several
         // different pointers are ambiguous and stay untracked rather than guessed. There is no
         // points-to analysis here; multi-value slots are simply not followed.
+        //
+        // The stores in this function are only all of a slot's stores while the slot's address
+        // stays in this function. A slot passed to a callee (`refill(&p)`) or copied into
+        // another register can be written behind the checker's back, so that slot is not
+        // followed either.
+        let passed_on = registers_passed_on(func);
         let mut unique_slot_value: HashMap<String, Option<String>> = HashMap::new();
         for (val, dest) in pointer_stores(func) {
             let entry = unique_slot_value
@@ -637,8 +643,11 @@ impl<'a> Analysis<'a> {
                                 .get(ptr)
                                 .map(|ri| ri.kind == RootKind::StackAlloca)
                                 .unwrap_or(false);
+                            let is_private = !passed_on.contains(ptr.as_str());
                             match unique_slot_value.get(ptr) {
-                                Some(Some(v)) if is_stack_slot => prov.get(v).cloned(),
+                                Some(Some(v)) if is_stack_slot && is_private => {
+                                    prov.get(v).cloned()
+                                }
                                 _ => None,
                             }
                         }
@@ -1790,6 +1799,34 @@ fn pointer_stores(func: &Function) -> impl Iterator<Item = (&str, &str)> {
             } => Some((val.as_str(), ptr.as_str())),
             _ => None,
         })
+}
+
+/// Callee name prefixes of the LLVM intrinsics that take a stack slot's address without reading
+/// or writing the pointer stored in the slot: lifetime markers and debug-info declarations.
+const SLOT_NEUTRAL_INTRINSIC_PREFIXES: [&str; 2] = ["@llvm.lifetime.", "@llvm.dbg."];
+
+/// Every register whose value travels somewhere other than straight into a memory access: a
+/// call argument, the value operand of a `store`, the base of a `getelementptr`, a `phi`, a
+/// `ret`, and so on. A stack slot in this set can be written through a pointer the checker does
+/// not see, so the stores to the slot inside this function are not all of the slot's stores.
+fn registers_passed_on(func: &Function) -> HashSet<&str> {
+    let mut passed_on = HashSet::new();
+    for inst in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        match &inst.kind {
+            // A load reads through the address and hands the address to nobody.
+            InstKind::Load { .. } => {}
+            // A store writes through the destination; only the stored value travels.
+            InstKind::Store { val, .. } => {
+                passed_on.insert(val.as_str());
+            }
+            InstKind::Call { callee, .. }
+                if SLOT_NEUTRAL_INTRINSIC_PREFIXES
+                    .iter()
+                    .any(|prefix| callee.starts_with(prefix)) => {}
+            _ => passed_on.extend(inst.used_values()),
+        }
+    }
+    passed_on
 }
 
 fn inst_uses(inst: &Instruction, reg: &str) -> bool {
