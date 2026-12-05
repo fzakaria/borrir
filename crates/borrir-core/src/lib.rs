@@ -2187,4 +2187,105 @@ out:
             },
         ]);
     }
+
+    #[test]
+    fn failed_realloc_table() {
+        // Tests that the NULL edge of a failed realloc gives the old pointer back in the state
+        // the pointer had before the call, and not always as owned. Each case checks one
+        // function and compares the exact list of diagnostic codes.
+        run_table(&[
+            Case {
+                description: "a failed realloc leaves the old pointer in the object that holds it",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+
+define ptr @f(i64 %n) {
+entry:
+  %obj = call noalias ptr @malloc(i64 16)
+  %p = call noalias ptr @malloc(i64 8)
+  store ptr %p, ptr %obj
+  %q = call ptr @realloc(ptr %p, i64 %n)
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %fail, label %ok
+fail:
+  ret ptr %obj
+ok:
+  store ptr %q, ptr %obj
+  ret ptr %obj
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a failed realloc leaves the old pointer handed off",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+
+define void @f(ptr %out, i64 %n) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  store ptr %p, ptr %out
+  %q = call ptr @realloc(ptr %p, i64 %n)
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %fail, label %ok
+fail:
+  ret void
+ok:
+  store ptr %q, ptr %out
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "freeing the object after a failed realloc leaks the old pointer",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+
+define ptr @f(i64 %n) {
+entry:
+  %obj = call noalias ptr @malloc(i64 16)
+  %p = call noalias ptr @malloc(i64 8)
+  store ptr %p, ptr %obj
+  %q = call ptr @realloc(ptr %p, i64 %n)
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %fail, label %ok
+fail:
+  call void @free(ptr %obj)
+  ret ptr null
+ok:
+  store ptr %q, ptr %obj
+  ret ptr %obj
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "a failed realloc of an owned pointer still leaks it",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+
+define void @f(i64 %n) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %q = call ptr @realloc(ptr %p, i64 %n)
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %fail, label %ok
+fail:
+  ret void
+ok:
+  call void @free(ptr %q)
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+        ]);
+    }
 }

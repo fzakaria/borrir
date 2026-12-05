@@ -1059,30 +1059,36 @@ impl<'a> Analysis<'a> {
                 if iter_guard > nblocks * 32 + 64 {
                     break;
                 }
-                let Some(mut state) = in_states[bi].clone() else {
+                let Some(in_state) = in_states[bi].clone() else {
                     continue;
                 };
+                let mut state = in_state.clone();
                 for inst in &func.blocks[bi].instructions {
                     transfer.apply(inst, &mut state);
                 }
-                if out_states[bi].as_ref() != Some(&state) {
-                    out_states[bi] = Some(state.clone());
-                    for &si in &succs[bi] {
-                        let edge_state = refine_null_edge(
-                            &func.blocks[bi],
-                            &func.blocks[si].label,
-                            &null_tests,
-                            &realloc_links,
-                            &state,
-                        );
-                        let merged = match &in_states[si] {
-                            None => edge_state,
-                            Some(existing) => join_state_maps(existing, &edge_state),
-                        };
-                        if in_states[si].as_ref() != Some(&merged) {
-                            in_states[si] = Some(merged);
-                            worklist.push_back(si);
-                        }
+                out_states[bi] = Some(state.clone());
+
+                // The state on an outgoing edge is read from the state the block ends in
+                // and, after a failed realloc, from the state the block starts in. A new
+                // start state can change an edge while the end state stays the same, so
+                // every visit of the block refreshes its successors.
+                for &si in &succs[bi] {
+                    let edge_state = refine_null_edge(
+                        &func.blocks[bi],
+                        &func.blocks[si].label,
+                        &null_tests,
+                        &realloc_links,
+                        &transfer,
+                        &in_state,
+                        &state,
+                    );
+                    let merged = match &in_states[si] {
+                        None => edge_state,
+                        Some(existing) => join_state_maps(existing, &edge_state),
+                    };
+                    if in_states[si].as_ref() != Some(&merged) {
+                        in_states[si] = Some(merged);
+                        worklist.push_back(si);
                     }
                 }
             }
@@ -1424,7 +1430,7 @@ impl<'a> Analysis<'a> {
                         // root freed on one path and returned on another is
                         // neither "returned" nor "maybe freed" on both.
                         for (view_val, view_state) in
-                            self.return_views(bi, ii, val.as_ref(), &state)
+                            self.return_views(&transfer, bi, ii, val.as_ref(), &state)
                         {
                             let view = Checker {
                                 state: &view_state,
@@ -1552,6 +1558,7 @@ impl<'a> Analysis<'a> {
     /// merged state as is.
     fn return_views(
         &self,
+        transfer: &Transfer,
         bi: usize,
         ii: usize,
         val: Option<&String>,
@@ -1567,12 +1574,19 @@ impl<'a> Analysis<'a> {
         }
         let mut views = Vec::new();
         for &pi in &self.preds[bi] {
-            let Some(out) = &self.out_states[pi] else {
+            let (Some(pred_in), Some(out)) = (&self.in_states[pi], &self.out_states[pi]) else {
                 continue;
             };
             let pred = &self.func.blocks[pi];
-            let edge =
-                refine_null_edge(pred, &blk.label, &self.null_tests, &self.realloc_links, out);
+            let edge = refine_null_edge(
+                pred,
+                &blk.label,
+                &self.null_tests,
+                &self.realloc_links,
+                transfer,
+                pred_in,
+                out,
+            );
             let v = val.map(|v| {
                 blk.instructions[..ii]
                     .iter()
@@ -1678,6 +1692,25 @@ struct Transfer<'a> {
 }
 
 impl Transfer<'_> {
+    /// The state of the root `old` just before the instruction of `blk` that defines `new`,
+    /// when `blk` starts in `in_state`. `None` when no instruction of `blk` defines `new`.
+    fn state_before(
+        &self,
+        blk: &BasicBlock,
+        new: &str,
+        old: &str,
+        in_state: &BTreeMap<String, OwnState>,
+    ) -> Option<OwnState> {
+        let mut state = in_state.clone();
+        for inst in &blk.instructions {
+            if inst.result.as_deref() == Some(new) {
+                return state.get(old).cloned();
+            }
+            self.apply(inst, &mut state);
+        }
+        None
+    }
+
     /// Advance `state` across `inst`.
     fn apply(&self, inst: &Instruction, state: &mut BTreeMap<String, OwnState>) {
         match &inst.kind {
@@ -2497,14 +2530,17 @@ fn blocks_reachable_from(start: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
     seen
 }
 
-/// State carried along the CFG edge `blk -> target`. On the NULL edge of a
-/// `br` on a NULL test, the tested root is `Null`; if that root is a realloc
-/// result, the pointer it would have replaced is still owned (`Live`).
+/// State carried along the CFG edge `blk -> target`, where `blk` starts in
+/// `in_state` and ends in `state`. On the NULL edge of a `br` on a NULL test,
+/// the tested root is `Null`; if that root is a realloc result, the pointer
+/// the realloc would have replaced is what that pointer was before the call.
 fn refine_null_edge(
     blk: &BasicBlock,
     target: &str,
     null_tests: &HashMap<String, (String, bool)>,
     realloc_links: &HashMap<String, String>,
+    transfer: &Transfer,
+    in_state: &BTreeMap<String, OwnState>,
     state: &BTreeMap<String, OwnState>,
 ) -> BTreeMap<String, OwnState> {
     let Some(InstKind::Br {
@@ -2532,10 +2568,17 @@ fn refine_null_edge(
     if out.contains_key(root) {
         out.insert(root.clone(), OwnState::Null);
     }
+
+    // A failed realloc leaves its argument untouched, so the old pointer is again owned,
+    // held by an object, or handed off, as before the call. A realloc in an earlier block
+    // than the test is not replayed: the old pointer then counts as owned.
     if let Some(old) = realloc_links.get(root)
         && out.contains_key(old)
     {
-        out.insert(old.clone(), OwnState::Live);
+        let before = transfer
+            .state_before(blk, root, old, in_state)
+            .unwrap_or(OwnState::Live);
+        out.insert(old.clone(), before);
     }
     out
 }
