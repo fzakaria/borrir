@@ -29,9 +29,9 @@ jobs:
             experimental-features = nix-command flakes
 
       - name: Formatting
-        # `nix fmt -- --ci` reports unformatted files and still exits 0, so its exit code is not a
-        # signal. Assert the invariant instead: the formatted content equals the checked-in
-        # content. Line endings are git's business (a checkout may be CRLF), so ignore them.
+        # Run the formatter over the tree, then require that the formatter changed nothing: the
+        # checked-in content must already be formatted. `--ignore-cr-at-eol` keeps a CRLF checkout
+        # from failing the step, because line endings are git's business and not the formatter's.
         run: |
           nix fmt
           git diff --ignore-cr-at-eol --exit-code
