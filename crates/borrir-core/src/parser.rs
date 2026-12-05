@@ -56,12 +56,15 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
             let mut header = code.to_string();
             let start_line = line_no;
             let start_raw = raw;
-            while !header.contains('{') && i + 1 < lines.len() {
+            while body_brace(&header).is_none() && i + 1 < lines.len() {
                 i += 1;
                 header.push(' ');
                 header.push_str(strip_comment(lines[i]).trim());
             }
-            let sig_part = header.split('{').next().unwrap_or(&header).trim();
+            let sig_part = match body_brace(&header) {
+                Some(b) => header[..b].trim(),
+                None => header.trim(),
+            };
             let (decl, fn_attrs) = match parse_signature(sig_part, true, start_line, start_raw) {
                 Ok(v) => v,
                 Err(e) => {
@@ -378,10 +381,14 @@ fn parse_signature(
 
 fn parse_return_type(prefix: &str) -> (bool, PtrAttrs) {
     let attrs = parse_attrs_from_text(prefix);
+    // An aggregate return (`{ ptr, i64 }`, `<{ ... }>`, `[2 x ptr]`) is not a
+    // pointer even when it contains one.
+    let aggregate = prefix.contains('{') || prefix.contains('[');
     let tokens: Vec<&str> = prefix.split_whitespace().collect();
-    let ret_is_ptr = tokens
-        .iter()
-        .any(|t| *t == "ptr" || t.ends_with('*') || t.starts_with("ptr("));
+    let ret_is_ptr = !aggregate
+        && tokens
+            .iter()
+            .any(|t| *t == "ptr" || t.ends_with('*') || t.starts_with("ptr("));
     (ret_is_ptr, attrs)
 }
 
@@ -1137,6 +1144,18 @@ fn extract_all_regs(s: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+/// Byte index of the `{` that opens a function body in a `define` header.
+///
+/// The body brace is the first `{` after the parameter list, so literal
+/// struct return types (`define { i64, i64 } @f(...) {`) are not mistaken
+/// for it.
+fn body_brace(header: &str) -> Option<usize> {
+    let at = header.find('@')?;
+    let open = header[at..].find('(')? + at;
+    let close = find_matching_paren(header, open)?;
+    header[close..].find('{').map(|b| close + b)
 }
 
 fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
