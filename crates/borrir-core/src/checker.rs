@@ -107,8 +107,18 @@ impl OwnState {
         match (a, b) {
             // NULL on one path owns nothing there: the other path decides.
             (Null, other) | (other, Null) => other.clone(),
-            // Handed off on one path: the other path decides (a leak there
-            // is still a leak).
+            // Handed off on one path: a leak on the other path is still a
+            // leak, and a free or move there is only a maybe.
+            (Escaped, Escaped) => Escaped,
+            (Escaped, Live) | (Live, Escaped) => Live,
+            (Escaped, Freed { at, by }) | (Freed { at, by }, Escaped) => MaybeFreed {
+                at: at.clone(),
+                by: by.clone(),
+            },
+            (Escaped, Moved { at, by }) | (Moved { at, by }, Escaped) => MaybeMoved {
+                at: at.clone(),
+                by: by.clone(),
+            },
             (Escaped, other) | (other, Escaped) => other.clone(),
             (Live, Live) => Live,
             (Moved { at, by }, Moved { .. }) => Moved {
@@ -532,6 +542,11 @@ struct Analysis<'a> {
     prov: HashMap<String, Provenance>,
     loans: BTreeMap<String, Loan>,
     use_spans: HashMap<String, Span>,
+    /// Roots stored into a heap object this function owns, keyed by the stored root, with the
+    /// heap objects that hold it; see `build`.
+    parents: HashMap<String, BTreeSet<String>>,
+    /// The inverse of `parents`: a heap object this function owns, with the roots stored in it.
+    children: HashMap<String, BTreeSet<String>>,
     live_after: Vec<Vec<HashSet<String>>>,
     init_state: BTreeMap<String, OwnState>,
     in_states: Vec<Option<BTreeMap<String, OwnState>>>,
@@ -875,10 +890,32 @@ impl<'a> Analysis<'a> {
         // NULL tests of heap roots (`%c = icmp eq ptr %p, null`), keyed by the
         // condition register, and realloc results linked to the pointer they
         // replace, so the NULL edge of a failed realloc gives the old one back.
+        //
+        // Heap roots stored into another heap root this function owns
+        // (`obj->buf = malloc(n)`) are contained in it: they follow the parent
+        // (escape with it, are fine if it is returned) and leak if it is freed.
         let mut null_tests: HashMap<String, (String, bool)> = HashMap::new();
         let mut realloc_links: HashMap<String, String> = HashMap::new();
+        let mut parents: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut children: HashMap<String, BTreeSet<String>> = HashMap::new();
         for blk in &func.blocks {
             for inst in &blk.instructions {
+                if let InstKind::Store {
+                    val,
+                    val_is_ptr: true,
+                    ptr,
+                } = &inst.kind
+                    && let (Some(vp), Some(dp)) = (prov.get(val), prov.get(ptr))
+                    && !dp.roots.is_empty()
+                    && dp.roots.iter().all(|r| is_heap_root(&roots, r))
+                {
+                    for c in vp.roots.iter().filter(|r| requires_drop(&roots, r)) {
+                        for par in dp.roots.iter().filter(|par| *par != c) {
+                            parents.entry(c.clone()).or_default().insert(par.clone());
+                            children.entry(par.clone()).or_default().insert(c.clone());
+                        }
+                    }
+                }
                 let Some(res) = &inst.result else { continue };
                 match &inst.kind {
                     InstKind::PtrNullCmp { ptr, eq } => {
@@ -929,6 +966,7 @@ impl<'a> Analysis<'a> {
             let transfer = Transfer {
                 prov: &prov,
                 roots: &roots,
+                children: &children,
                 callees,
                 opts,
             };
@@ -975,6 +1013,8 @@ impl<'a> Analysis<'a> {
             prov,
             loans: loans_by_reg,
             use_spans,
+            parents,
+            children,
             live_after,
             init_state,
             in_states,
@@ -990,6 +1030,7 @@ impl<'a> Analysis<'a> {
         let transfer = Transfer {
             prov: &self.prov,
             roots: &self.roots,
+            children: &self.children,
             callees: self.callees,
             opts,
         };
@@ -1338,6 +1379,23 @@ impl<'a> Analysis<'a> {
                             if returned_roots.contains(rname) {
                                 continue;
                             }
+                            // Contained in another heap object: that object's
+                            // fate decides, unless it was released.
+                            if let Some(ps) = self.parents.get(rname)
+                                && ps.iter().any(|par| {
+                                    returned_roots.contains(par)
+                                        || !matches!(
+                                            state.get(par),
+                                            Some(
+                                                OwnState::Freed { .. }
+                                                    | OwnState::MaybeFreed { .. }
+                                                    | OwnState::Null
+                                            )
+                                        )
+                                })
+                            {
+                                continue;
+                            }
                             if let Some(st) = state.get(rname)
                                 && matches!(
                                     st,
@@ -1467,6 +1525,7 @@ impl<'a> Analysis<'a> {
 struct Transfer<'a> {
     prov: &'a HashMap<String, Provenance>,
     roots: &'a BTreeMap<String, RootInfo>,
+    children: &'a HashMap<String, BTreeSet<String>>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
 }
@@ -1481,10 +1540,20 @@ impl Transfer<'_> {
                 ptr,
             } => {
                 // Stored into memory that outlives this frame: a parameter's or a
-                // global's memory, another heap object, or a pointer loaded from
-                // memory (no known root). A store into a local alloca is not.
-                if store_dest_escapes(self.prov, self.roots, ptr) {
-                    self.escape(val, state);
+                // global's memory, or a pointer loaded from memory (no known
+                // root). A store into a local alloca is not; a store into a heap
+                // object this function owns is containment (see `children`).
+                let dest_escapes = match self.prov.get(ptr) {
+                    None => true,
+                    Some(dp) => dp.roots.iter().any(|r| {
+                        !matches!(
+                            self.roots.get(r).map(|ri| ri.kind),
+                            Some(RootKind::StackAlloca | RootKind::HeapAlloc)
+                        )
+                    }),
+                };
+                if dest_escapes {
+                    self.escape(val, true, state);
                 }
             }
             InstKind::Alloca { .. } => {
@@ -1517,7 +1586,7 @@ impl Transfer<'_> {
                             // A borrow that the callee may keep is a hand-off when the
                             // caller asked for that reading of a capturing call.
                             if self.opts.escape_on_call && site.may_capture(idx, arg) {
-                                self.escape(&arg.value, state);
+                                self.escape(&arg.value, false, state);
                             }
                             continue;
                         }
@@ -1539,12 +1608,19 @@ impl Transfer<'_> {
         }
     }
 
-    /// Mark every live root of `val` that this function must drop as handed off.
-    fn escape(&self, val: &str, state: &mut BTreeMap<String, OwnState>) {
+    /// Mark every live root of `val` that this function must drop as handed off; with
+    /// `contents`, also what is stored in it. A store hands the whole object over; a capturing
+    /// call usually only borrows it (an init helper), so if the caller later frees the object,
+    /// its contents still leak.
+    fn escape(&self, val: &str, contents: bool, state: &mut BTreeMap<String, OwnState>) {
         let Some(p) = self.prov.get(val) else { return };
-        for r in &p.roots {
+        let mut work: Vec<&String> = p.roots.iter().collect();
+        while let Some(r) = work.pop() {
             if requires_drop(self.roots, r) && state.get(r) == Some(&OwnState::Live) {
                 state.insert(r.clone(), OwnState::Escaped);
+                if contents && let Some(cs) = self.children.get(r) {
+                    work.extend(cs.iter());
+                }
             }
         }
     }
@@ -2010,6 +2086,11 @@ fn registers_passed_on(func: &Function) -> HashSet<&str> {
 
 fn inst_uses(inst: &Instruction, reg: &str) -> bool {
     inst.used_values().contains(&reg)
+}
+
+/// Whether `r` names a heap allocation made by this function.
+fn is_heap_root(roots: &BTreeMap<String, RootInfo>, r: &str) -> bool {
+    roots.get(r).map(|ri| ri.kind) == Some(RootKind::HeapAlloc)
 }
 
 /// Whether `r` names a root this function has to free, move or hand off before it returns:
