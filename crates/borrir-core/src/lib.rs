@@ -897,4 +897,181 @@ entry:
             assert_eq!(m.functions[0].ret_is_ptr, *expected, "{description}");
         }
     }
+
+    #[test]
+    fn allocator_table() {
+        run_table(&[
+            Case {
+                description: "new then delete is clean",
+                ir: r#"
+declare noundef nonnull ptr @_Znwm(i64 noundef)
+declare void @_ZdlPvm(ptr noundef, i64 noundef)
+
+define void @f() {
+entry:
+  %p = call noalias noundef nonnull ptr @_Znwm(i64 noundef 4)
+  store i32 1, ptr %p
+  call void @_ZdlPvm(ptr noundef %p, i64 noundef 4)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "new without delete leaks",
+                ir: r#"
+declare noundef nonnull ptr @_Znwm(i64 noundef)
+
+define void @f() {
+entry:
+  %p = call noundef nonnull ptr @_Znwm(i64 noundef 4)
+  store i32 1, ptr %p
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "new[] then delete[] twice is a double free",
+                ir: r#"
+declare noundef nonnull ptr @_Znam(i64 noundef)
+declare void @_ZdaPv(ptr noundef)
+
+define void @f() {
+entry:
+  %p = call noundef nonnull ptr @_Znam(i64 noundef 16)
+  call void @_ZdaPv(ptr noundef %p)
+  call void @_ZdaPv(ptr noundef %p)
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "aligned nothrow new then aligned delete is clean",
+                ir: r#"
+declare ptr @_ZnwmSt11align_val_tRKSt9nothrow_t(i64, i64, ptr)
+declare void @_ZdlPvSt11align_val_t(ptr, i64)
+
+define void @f(ptr %nt) {
+entry:
+  %p = call ptr @_ZnwmSt11align_val_tRKSt9nothrow_t(i64 64, i64 64, ptr %nt)
+  call void @_ZdlPvSt11align_val_t(ptr %p, i64 64)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "strdup without free leaks",
+                ir: r#"
+declare noalias ptr @strdup(ptr nocapture readonly)
+
+define i64 @f(ptr readonly %s) {
+entry:
+  %d = call ptr @strdup(ptr %s)
+  %c = load i8, ptr %d
+  ret i64 0
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "strndup then free is clean",
+                ir: r#"
+declare noalias ptr @strndup(ptr nocapture readonly, i64)
+declare void @free(ptr)
+
+define void @f(ptr readonly %s) {
+entry:
+  %d = call ptr @strndup(ptr %s, i64 8)
+  call void @free(ptr %d)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "use of the old pointer after realloc",
+                ir: r#"
+declare ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call ptr @malloc(i64 4)
+  %q = call ptr @realloc(ptr %p, i64 8)
+  store i32 1, ptr %p
+  call void @free(ptr %q)
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "realloc result freed is clean",
+                ir: r#"
+declare ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call ptr @malloc(i64 4)
+  %q = call ptr @realloc(ptr %p, i64 8)
+  store i32 1, ptr %q
+  call void @free(ptr %q)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "realloc result not freed leaks",
+                ir: r#"
+declare ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+
+define void @f() {
+entry:
+  %p = call ptr @malloc(i64 4)
+  %q = call ptr @realloc(ptr %p, i64 8)
+  store i32 1, ptr %q
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "fopen then fclose is clean",
+                ir: r#"
+declare noalias ptr @fopen(ptr nocapture readonly, ptr nocapture readonly)
+declare i32 @fclose(ptr)
+
+define void @f(ptr readonly %path, ptr readonly %mode) {
+entry:
+  %fp = call noalias ptr @fopen(ptr %path, ptr %mode)
+  %r = call i32 @fclose(ptr %fp)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "an unknown callee returning ptr is not an allocator",
+                ir: r#"
+declare ptr @lookup(i64)
+
+define void @f() {
+entry:
+  %p = call ptr @lookup(i64 1)
+  store i32 1, ptr %p
+  ret void
+}
+"#,
+                expected: &[],
+            },
+        ]);
+    }
 }

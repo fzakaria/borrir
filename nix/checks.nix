@@ -57,6 +57,7 @@ in
     check_bug ${../examples/bugs/branch-free.ll} "E0007 E0008"
     check_bug ${../examples/bugs/loop-free.ll} "E0002 E0008"
     check_bug ${../examples/bugs/switch-handler.ll} "E0001 E0007"
+    check_bug ${../examples/bugs/cxx-new-delete.ll} "E0002 E0007"
 
     # The other half of the contract: real clang output must stay clean. These fixtures are
     # what false positives look like in practice (phantom leaks for pointers returned through a
