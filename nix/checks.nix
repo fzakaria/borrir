@@ -16,7 +16,6 @@ in
 
   # Verify libir, ir-hash, and every intentional bug example.
   borrow-checks = pkgs.runCommand "borrir-borrow-checks" { nativeBuildInputs = [ borrir ]; } ''
-
     borrir check ${../libir} ${../packages/ir-hash/src/hash.ll}
 
     # Each fixture states its diagnostics in its own header comment, so the gate asserts exactly
@@ -74,7 +73,6 @@ in
 
   # Drive the real compiled WebAssembly module from Node to verify the browser engine.
   wasm-check = pkgs.runCommand "borrir-wasm-check" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
-
     node --input-type=module - <<'EOF'
     import fs from "node:fs";
 
@@ -122,7 +120,6 @@ in
         ];
       }
       ''
-
         test -f ${site}/index.html
         test -f ${site}/style.css
         test -f ${site}/js.*/app.js
@@ -149,7 +146,6 @@ in
 // lib.optionalAttrs (system == "x86_64-linux") {
   # Build, run, and verify real zero-libc x86_64 static ELF binaries + .bc packaging!
   e2e-x86_64 = pkgs.runCommand "borrir-e2e-x86_64" { nativeBuildInputs = [ borrir ]; } ''
-
     cp -r ${self} tree
     chmod -R u+w tree
     cd tree

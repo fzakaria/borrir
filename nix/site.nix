@@ -7,7 +7,6 @@
   commit ? "main",
 }:
 pkgs.runCommand "borrir-site" { } ''
-
   mkdir -p $out
   cp -r ${../site}/. $out/
   cp ${../docs/img/mark.svg} $out/mark.svg

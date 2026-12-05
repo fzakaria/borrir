@@ -10,7 +10,6 @@ let
   };
 in
 pkgs.runCommand "borrir-js-vendor" { } ''
-
   mkdir -p $out unpack
   tar -xzf ${viz} -C unpack
   cp unpack/package/lib/viz-standalone.mjs $out/viz.mjs
