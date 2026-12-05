@@ -1074,4 +1074,227 @@ entry:
             },
         ]);
     }
+
+    #[test]
+    fn null_path_table() {
+        run_table(&[
+            Case {
+                description: "malloc, return on NULL, free",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %isnull = icmp eq ptr %p, null
+  br i1 %isnull, label %out, label %use
+use:
+  store i32 1, ptr %p
+  call void @free(ptr %p)
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "NULL on the left of the compare",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %isnull = icmp eq ptr null, %p
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %p)
+  ret void
+out:
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "icmp ne with the branches swapped",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %ok = icmp ne ptr %p, null
+  br i1 %ok, label %use, label %fail
+use:
+  call void @free(ptr %p)
+  ret i32 0
+fail:
+  ret i32 1
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "leak on the non-NULL path is still found",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define i32 @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %isnull = icmp eq ptr %p, null
+  br i1 %isnull, label %fail, label %use
+use:
+  store i32 1, ptr %p
+  ret i32 0
+fail:
+  ret i32 1
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "compare with another pointer is not a NULL test",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(ptr %q) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %same = icmp eq ptr %p, %q
+  br i1 %same, label %out, label %use
+use:
+  call void @free(ptr %p)
+  ret void
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "NULL test of a derived pointer is not refined",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 16)
+  %fld = getelementptr inbounds i8, ptr %p, i64 8
+  %isnull = icmp eq ptr %fld, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %p)
+  ret void
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "use after free is still found after a NULL check",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %isnull = icmp eq ptr %p, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %p)
+  store i32 1, ptr %p
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "an allocation made after an early return is not leaked by it",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i32 %n) {
+entry:
+  %bad = icmp slt i32 %n, 0
+  br i1 %bad, label %early, label %go
+early:
+  ret i32 1
+go:
+  %p = call noalias ptr @malloc(i64 4)
+  call void @free(ptr %p)
+  ret i32 0
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "realloc failure frees the old pointer",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+
+define i32 @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %pnull = icmp eq ptr %p, null
+  br i1 %pnull, label %fail0, label %grow
+grow:
+  %q = call ptr @realloc(ptr %p, i64 8)
+  %qnull = icmp eq ptr %q, null
+  br i1 %qnull, label %fail1, label %ok
+fail1:
+  call void @free(ptr %p)
+  ret i32 1
+ok:
+  call void @free(ptr %q)
+  ret i32 0
+fail0:
+  ret i32 1
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "realloc failure that drops the old pointer leaks it",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+
+define i32 @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  %pnull = icmp eq ptr %p, null
+  br i1 %pnull, label %fail0, label %grow
+grow:
+  %q = call ptr @realloc(ptr %p, i64 8)
+  %qnull = icmp eq ptr %q, null
+  br i1 %qnull, label %fail1, label %ok
+fail1:
+  ret i32 1
+ok:
+  call void @free(ptr %q)
+  ret i32 0
+fail0:
+  ret i32 1
+}
+"#,
+                expected: &["E0007"],
+            },
+        ]);
+    }
 }

@@ -157,6 +157,12 @@ pub enum InstKind {
         cases: Vec<(String, String)>,
     },
     Unreachable,
+    /// `icmp eq|ne ptr %p, null` (either operand order): a NULL test of `%p`.
+    /// `eq` is true when the result is true for a NULL pointer.
+    PtrNullCmp {
+        ptr: String,
+        eq: bool,
+    },
     Other {
         opcode: String,
         operands: Vec<String>,
@@ -229,6 +235,7 @@ impl Instruction {
                 }
             }
             InstKind::Switch { val, .. } => push_reg(&mut out, val),
+            InstKind::PtrNullCmp { ptr, .. } => push_reg(&mut out, ptr),
             InstKind::Other { operands, .. } => {
                 for op in operands {
                     push_reg(&mut out, op);

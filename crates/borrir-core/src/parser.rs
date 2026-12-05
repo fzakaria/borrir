@@ -498,6 +498,8 @@ fn parse_instruction(
         parse_switch(rhs)
     } else if rhs == "unreachable" {
         InstKind::Unreachable
+    } else if let Some(k) = parse_ptr_null_cmp(rhs) {
+        k
     } else {
         let opcode = rhs.split_whitespace().next().unwrap_or("");
         if !is_valid_llvm_opcode(opcode) {
@@ -990,6 +992,29 @@ fn parse_ret(rhs: &str) -> InstKind {
     let is_ptr = toks.iter().any(|t| t == "ptr" || t.ends_with('*'));
     let val = extract_operand_value(rest);
     InstKind::Ret { val, is_ptr }
+}
+
+/// `icmp eq|ne ptr %p, null` or `icmp eq|ne ptr null, %p`.
+fn parse_ptr_null_cmp(rhs: &str) -> Option<InstKind> {
+    let rest = rhs.strip_prefix("icmp ")?.trim_start();
+    let (eq, rest) = if let Some(r) = rest.strip_prefix("eq ") {
+        (true, r)
+    } else if let Some(r) = rest.strip_prefix("ne ") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let rest = rest.trim_start().strip_prefix("ptr ")?;
+    let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
+    let ptr = match ops.as_slice() {
+        [a, "null"] if a.starts_with('%') => a,
+        ["null", b] if b.starts_with('%') => b,
+        _ => return None,
+    };
+    Some(InstKind::PtrNullCmp {
+        ptr: ptr.to_string(),
+        eq,
+    })
 }
 
 fn parse_br(rhs: &str) -> InstKind {

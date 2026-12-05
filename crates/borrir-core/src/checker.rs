@@ -60,16 +60,32 @@ struct RootInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OwnState {
     Live,
-    Moved { at: Span, by: String },
-    Freed { at: Span, by: String },
-    MaybeMoved { at: Span, by: String },
-    MaybeFreed { at: Span, by: String },
+    /// Nothing is owned on this path: the allocating call has not run yet,
+    /// or a NULL test showed the pointer is NULL. There is nothing to drop.
+    Null,
+    Moved {
+        at: Span,
+        by: String,
+    },
+    Freed {
+        at: Span,
+        by: String,
+    },
+    MaybeMoved {
+        at: Span,
+        by: String,
+    },
+    MaybeFreed {
+        at: Span,
+        by: String,
+    },
 }
 
 impl OwnState {
     fn label(&self) -> &'static str {
         match self {
             OwnState::Live => "live",
+            OwnState::Null => "null",
             OwnState::Moved { .. } => "moved",
             OwnState::Freed { .. } => "freed",
             OwnState::MaybeMoved { .. } => "maybe-moved",
@@ -80,6 +96,8 @@ impl OwnState {
     fn join(a: &OwnState, b: &OwnState) -> OwnState {
         use OwnState::*;
         match (a, b) {
+            // NULL on one path owns nothing there: the other path decides.
+            (Null, other) | (other, Null) => other.clone(),
             (Live, Live) => Live,
             (Moved { at, by }, Moved { .. }) => Moved {
                 at: at.clone(),
@@ -847,10 +865,50 @@ impl<'a> Analysis<'a> {
             }
         }
 
+        // NULL tests of heap roots (`%c = icmp eq ptr %p, null`), keyed by the
+        // condition register, and realloc results linked to the pointer they
+        // replace, so the NULL edge of a failed realloc gives the old one back.
+        let mut null_tests: HashMap<String, (String, bool)> = HashMap::new();
+        let mut realloc_links: HashMap<String, String> = HashMap::new();
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                let Some(res) = &inst.result else { continue };
+                match &inst.kind {
+                    InstKind::PtrNullCmp { ptr, eq } => {
+                        if roots.get(ptr).map(|r| r.kind) == Some(RootKind::HeapAlloc) {
+                            null_tests.insert(res.clone(), (ptr.clone(), *eq));
+                        }
+                    }
+                    InstKind::Call { callee, args, .. } => {
+                        let is_realloc = callees
+                            .get(callee)
+                            .map(|s| s.ret_is_alloc && s.frees_param == Some(0))
+                            .unwrap_or(false);
+                        if is_realloc
+                            && roots.get(res).map(|r| r.kind) == Some(RootKind::HeapAlloc)
+                            && let Some(old) = args.first().and_then(|a| prov.get(&a.value))
+                            && old.roots.len() == 1
+                        {
+                            let old_root = old.roots.iter().next().cloned().unwrap_or_default();
+                            realloc_links.insert(res.clone(), old_root);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // 4. Forward CFG dataflow analysis for ownership state of every root.
+        // A heap root owns nothing until its allocating call runs (the call sets
+        // it `Live`), so a return before the call does not leak it.
         let mut init_state: BTreeMap<String, OwnState> = BTreeMap::new();
-        for name in roots.keys() {
-            init_state.insert(name.clone(), OwnState::Live);
+        for (name, ri) in &roots {
+            let st = if ri.kind == RootKind::HeapAlloc {
+                OwnState::Null
+            } else {
+                OwnState::Live
+            };
+            init_state.insert(name.clone(), st);
         }
 
         let nblocks = func.blocks.len();
@@ -877,9 +935,16 @@ impl<'a> Analysis<'a> {
                 if out_states[bi].as_ref() != Some(&state) {
                     out_states[bi] = Some(state.clone());
                     for &si in &succs[bi] {
+                        let edge_state = refine_null_edge(
+                            &func.blocks[bi],
+                            &func.blocks[si].label,
+                            &null_tests,
+                            &realloc_links,
+                            &state,
+                        );
                         let merged = match &in_states[si] {
-                            None => state.clone(),
-                            Some(existing) => join_state_maps(existing, &state),
+                            None => edge_state,
+                            Some(existing) => join_state_maps(existing, &edge_state),
                         };
                         if in_states[si].as_ref() != Some(&merged) {
                             in_states[si] = Some(merged);
@@ -1497,7 +1562,7 @@ impl Checker<'_> {
                 continue;
             };
             match st {
-                OwnState::Live => {}
+                OwnState::Live | OwnState::Null => {}
                 OwnState::Moved { at, by } => {
                     report.push(
                         Diagnostic {
@@ -1764,7 +1829,7 @@ impl Checker<'_> {
                         );
                         return;
                     }
-                    OwnState::Live => {}
+                    OwnState::Live | OwnState::Null => {}
                 }
             }
             self.loans_before_consume(root, ptr, callee, span, report);
@@ -1922,6 +1987,49 @@ fn constant_index_path(indices: &[String]) -> Option<String> {
     } else {
         None
     }
+}
+
+/// State carried along the CFG edge `blk -> target`. On the NULL edge of a
+/// `br` on a NULL test, the tested root is `Null`; if that root is a realloc
+/// result, the pointer it would have replaced is still owned (`Live`).
+fn refine_null_edge(
+    blk: &BasicBlock,
+    target: &str,
+    null_tests: &HashMap<String, (String, bool)>,
+    realloc_links: &HashMap<String, String>,
+    state: &BTreeMap<String, OwnState>,
+) -> BTreeMap<String, OwnState> {
+    let Some(InstKind::Br {
+        targets,
+        cond: Some(cond),
+    }) = blk.instructions.last().map(|i| &i.kind)
+    else {
+        return state.clone();
+    };
+    let Some((root, null_when_true)) = null_tests.get(cond.as_str()) else {
+        return state.clone();
+    };
+    if targets.len() != 2 || targets[0] == targets[1] {
+        return state.clone();
+    }
+    let null_target = if *null_when_true {
+        &targets[0]
+    } else {
+        &targets[1]
+    };
+    if null_target != target {
+        return state.clone();
+    }
+    let mut out = state.clone();
+    if out.contains_key(root) {
+        out.insert(root.clone(), OwnState::Null);
+    }
+    if let Some(old) = realloc_links.get(root)
+        && out.contains_key(old)
+    {
+        out.insert(old.clone(), OwnState::Live);
+    }
+    out
 }
 
 fn collect_cfg_edges(func: &Function) -> Vec<CfgEdge> {
