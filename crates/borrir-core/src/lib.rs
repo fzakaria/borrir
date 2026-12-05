@@ -1622,6 +1622,67 @@ entry:
                 &["E0007"],
             ),
             (
+                "stored in the object on one path only still leaks on the other",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define ptr @f(i1 %c) {
+entry:
+  %obj = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  br i1 %c, label %t, label %j
+t:
+  store ptr %buf, ptr %obj
+  br label %j
+j:
+  ret ptr %obj
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "handing the object off does not carry what only one path stored in it",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %out, i1 %c) {
+entry:
+  %obj = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  br i1 %c, label %t, label %j
+t:
+  store ptr %buf, ptr %obj
+  br label %j
+j:
+  store ptr %obj, ptr %out
+  ret void
+}
+"#,
+                &["E0007"],
+            ),
+            (
+                "a buffer stored in two objects is held while one of them is",
+                false,
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define ptr @f() {
+entry:
+  %a = call noalias ptr @malloc(i64 16)
+  %b = call noalias ptr @malloc(i64 16)
+  %buf = call noalias ptr @malloc(i64 64)
+  store ptr %buf, ptr %a
+  store ptr %buf, ptr %b
+  call void @free(ptr %a)
+  ret ptr %b
+}
+"#,
+                &[],
+            ),
+            (
                 "a capturing call borrows the object: freeing it later leaks its contents",
                 true,
                 r#"
