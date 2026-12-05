@@ -762,4 +762,139 @@ a_b:
         assert!(dot.contains("label=\"a.b: "), "{dot}");
         assert!(dot.contains("label=\"a_b: "), "{dot}");
     }
+
+    /// One row of the table-driven ownership tests: `expected` is the exact
+    /// list of diagnostic codes, in report order (`[]` means clean).
+    struct Case {
+        description: &'static str,
+        ir: &'static str,
+        expected: &'static [&'static str],
+    }
+
+    fn run_table(cases: &[Case]) {
+        let mut failed = Vec::new();
+        for c in cases {
+            let got = codes(c.ir);
+            if got != c.expected {
+                failed.push(format!(
+                    "{}: expected {:?}, got {:?}",
+                    c.description, c.expected, got
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn struct_return_table() {
+        run_table(&[
+            Case {
+                description: "literal struct return is parsed",
+                ir: r#"
+define internal { i64, i64 } @pair(i64 %a) {
+entry:
+  %s = insertvalue { i64, i64 } undef, i64 %a, 0
+  ret { i64, i64 } %s
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "struct return holding a pointer is parsed",
+                ir: r#"
+define { ptr, i64 } @wrap(ptr %p) {
+entry:
+  %s = insertvalue { ptr, i64 } undef, ptr %p, 0
+  ret { ptr, i64 } %s
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "nested struct return is parsed",
+                ir: r#"
+define { { i32 }, ptr } @nested() {
+entry:
+  ret { { i32 }, ptr } zeroinitializer
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "packed struct return is parsed",
+                ir: r#"
+define <{ i8, i32 }> @packed() {
+entry:
+  ret <{ i8, i32 }> zeroinitializer
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "body brace on the next line",
+                ir: r#"
+define { i64, i64 } @split(i64 %a)
+{
+entry:
+  ret { i64, i64 } zeroinitializer
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a leak inside a struct-returning function is still found",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define { i64, i64 } @leaky() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  store i64 1, ptr %p
+  ret { i64, i64 } zeroinitializer
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "plain scalar return still works",
+                ir: r#"
+define i64 @scalar() {
+entry:
+  ret i64 0
+}
+"#,
+                expected: &[],
+            },
+        ]);
+    }
+
+    #[test]
+    fn aggregate_return_is_not_a_pointer() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "plain ptr",
+                "define ptr @f() {\nentry:\n  ret ptr null\n}\n",
+                true,
+            ),
+            (
+                "struct holding ptr",
+                "define { ptr } @f() {\nentry:\n  ret { ptr } zeroinitializer\n}\n",
+                false,
+            ),
+            (
+                "array of ptr",
+                "define [2 x ptr] @f() {\nentry:\n  ret [2 x ptr] zeroinitializer\n}\n",
+                false,
+            ),
+            (
+                "scalar",
+                "define i64 @f() {\nentry:\n  ret i64 0\n}\n",
+                false,
+            ),
+        ];
+        for (description, ir, expected) in cases {
+            let m = parser::parse_module(ir).expect(description);
+            assert_eq!(m.functions[0].ret_is_ptr, *expected, "{description}");
+        }
+    }
 }
