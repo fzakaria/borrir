@@ -311,17 +311,57 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
     }
 }
 
+/// Functions whose returned pointer is a fresh owned allocation.
+const KNOWN_ALLOCATORS: &[&str] = &[
+    "@libir_alloc",
+    "@sys_mmap",
+    // C
+    "@malloc",
+    "@calloc",
+    "@aligned_alloc",
+    "@strdup",
+    "@strndup",
+    // C++ (Itanium ABI, LP64): operator new / new[], nothrow and aligned forms
+    "@_Znwm",
+    "@_Znam",
+    "@_ZnwmRKSt9nothrow_t",
+    "@_ZnamRKSt9nothrow_t",
+    "@_ZnwmSt11align_val_t",
+    "@_ZnamSt11align_val_t",
+    "@_ZnwmSt11align_val_tRKSt9nothrow_t",
+    "@_ZnamSt11align_val_tRKSt9nothrow_t",
+];
+
+/// Functions that release the allocation passed as parameter 0.
+const KNOWN_DEALLOCATORS: &[&str] = &[
+    "@libir_free",
+    "@sys_munmap",
+    // C
+    "@free",
+    "@fclose",
+    "@closedir",
+    // C++ (Itanium ABI, LP64): operator delete / delete[], sized, aligned
+    // and nothrow forms
+    "@_ZdlPv",
+    "@_ZdaPv",
+    "@_ZdlPvm",
+    "@_ZdaPvm",
+    "@_ZdlPvSt11align_val_t",
+    "@_ZdaPvSt11align_val_t",
+    "@_ZdlPvmSt11align_val_t",
+    "@_ZdaPvmSt11align_val_t",
+    "@_ZdlPvRKSt9nothrow_t",
+    "@_ZdaPvRKSt9nothrow_t",
+];
+
+/// Functions that release parameter 0 and return a new allocation.
+const KNOWN_REALLOCATORS: &[&str] = &["@realloc", "@reallocarray"];
+
 fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
     let mut table = HashMap::new();
 
-    // Known built-in allocators / deallocators (C and pure-IR `libir`).
-    for alloc_name in [
-        "@libir_alloc",
-        "@sys_mmap",
-        "@malloc",
-        "@calloc",
-        "@aligned_alloc",
-    ] {
+    // Known built-in allocators / deallocators (C, C++ and pure-IR `libir`).
+    for alloc_name in KNOWN_ALLOCATORS.iter().chain(KNOWN_REALLOCATORS) {
         table.insert(
             alloc_name.to_string(),
             CalleeSummary {
@@ -331,11 +371,28 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
             },
         );
     }
-    for free_name in ["@libir_free", "@free", "@sys_munmap"] {
+    for free_name in KNOWN_DEALLOCATORS {
         table.insert(
             free_name.to_string(),
             CalleeSummary {
                 ret_is_alloc: false,
+                frees_param: Some(0),
+                param_attrs: vec![PtrAttrs {
+                    frees: true,
+                    moves: true,
+                    ..Default::default()
+                }],
+            },
+        );
+    }
+
+    // `realloc(p, n)` hands `p` over to the result: model it as freeing
+    // parameter 0 and returning a new allocation.
+    for realloc_name in KNOWN_REALLOCATORS {
+        table.insert(
+            realloc_name.to_string(),
+            CalleeSummary {
+                ret_is_alloc: true,
                 frees_param: Some(0),
                 param_attrs: vec![PtrAttrs {
                     frees: true,
