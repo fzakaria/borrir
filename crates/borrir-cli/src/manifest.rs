@@ -202,7 +202,7 @@ impl LockFile {
         match pins.remove(name) {
             Some(pinned) if pinned == sha256 => Ok(()),
             Some(pinned) => Err(format!(
-                "`{name}` changed since borrir.lock was written (locked {pinned}, resolved                  {sha256}); re-run with --update-lock to accept"
+                "`{name}` changed since borrir.lock was written (locked {pinned}, resolved {sha256}); re-run with --update-lock to accept"
             )),
             None => Err(format!(
                 "`{name}` is not in borrir.lock; re-run with --update-lock to add it"
@@ -214,7 +214,7 @@ impl LockFile {
     pub fn check_complete(&self) -> Result<(), String> {
         match self.pins.as_ref().and_then(|pins| pins.keys().next()) {
             Some(stale) => Err(format!(
-                "`{stale}` is in borrir.lock but not in borrir.toml; re-run with --update-lock to                  rewrite it"
+                "`{stale}` is in borrir.lock but not in borrir.toml; re-run with --update-lock to rewrite it"
             )),
             None => Ok(()),
         }
@@ -352,6 +352,10 @@ mod tests {
         }
     }
 
+    /// Two spaces in a row: what a message carries when source indentation leaks into a string
+    /// literal that was wrapped across lines.
+    const WORD_GAP: &str = "  ";
+
     #[test]
     fn lockfile_rules() {
         // A pin that matches is accepted, and the lock is complete once every pin was matched.
@@ -363,6 +367,7 @@ mod tests {
         let mut lock = lock_with(&[("dep", "aaa")]);
         let err = lock.accept("dep", "bbb").unwrap_err();
         assert!(err.contains("changed since borrir.lock"), "{err}");
+        assert!(!err.contains(WORD_GAP), "{err}");
         assert!(err.contains("--update-lock"), "{err}");
 
         // A dependency with no pin cannot be verified.
@@ -374,6 +379,7 @@ mod tests {
         let lock = lock_with(&[("dep", "aaa"), ("gone", "bbb")]);
         let err = lock.check_complete().unwrap_err();
         assert!(err.contains("not in borrir.toml"), "{err}");
+        assert!(!err.contains(WORD_GAP), "{err}");
 
         // No lockfile: nothing is pinned, so nothing can drift and nothing is stale.
         let mut lock = LockFile::default();
