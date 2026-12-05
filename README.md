@@ -124,9 +124,16 @@ libir = { builtin = true }
 ir-hash = { path = "../../packages/ir-hash" }
 ```
 
-`borrir build` records each resolved dependency's SHA-256 in `borrir.lock` and fails
-if a dependency no longer matches it — a changed library, a new one, or one removed
-from the manifest. `--update-lock` accepts the new hashes and rewrites the file.
+`borrir build` records each resolved dependency's SHA-256 in `borrir.lock` and
+fails if a dependency no longer matches it — a changed library, a new one, or
+one removed from the manifest. `--update-lock` accepts the new hashes and
+rewrites the file.
+
+The hash covers all module sources together for a builtin package, the entry
+source file for a path dependency, and the `.bc` artifact for a bitcode
+dependency. A `borrir.lock` written by an earlier borrir pinned path
+dependencies by their assembled `.bc`, so a project with a path dependency needs
+`--update-lock` on the first build after upgrading.
 
 Package a pure-IR library into a verified `.bc` artifact and check its SHA-256
 and ownership invariants later:
