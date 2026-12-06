@@ -607,6 +607,9 @@ struct Analysis<'a> {
     null_tests: HashMap<String, (String, bool)>,
     /// Realloc results, each with the root the realloc replaces; see `build`.
     realloc_links: HashMap<String, String>,
+    /// Registers loaded from a heap field that a callee may have changed, each with the
+    /// register this function stored there; see `build`.
+    maybe_replaced: HashMap<String, String>,
     /// Predecessor block indices of each block.
     preds: Vec<Vec<usize>>,
     live_after: Vec<Vec<HashSet<String>>>,
@@ -852,13 +855,21 @@ impl<'a> Analysis<'a> {
         // A pointer loaded from a field of an owned heap object is an exact copy of the register
         // last stored there, while nothing can have written the field since. Such a load can
         // name the object of another field, so this grows until a pass finds no more loads.
-        loop {
+        let clobbered_loads = loop {
             let known = slot_copies.len();
             let found = HeapFields::new(func, &roots, callees, opts, &slot_copies, &followed_slots)
-                .copies(&succs);
-            slot_copies.extend(found);
+                .loads(&succs);
+            slot_copies.extend(found.exact);
             if slot_copies.len() == known {
-                break;
+                break found.clobbered;
+            }
+        };
+
+        // Every register that holds a clobbered load: the load itself, or an exact copy of it.
+        let mut maybe_replaced: HashMap<String, String> = HashMap::new();
+        for reg in clobbered_loads.keys().chain(slot_copies.keys()) {
+            if let Some(stored) = clobbered_loads.get(copied_register(&slot_copies, reg)) {
+                maybe_replaced.insert(reg.to_string(), stored.to_string());
             }
         }
 
@@ -1060,6 +1071,7 @@ impl<'a> Analysis<'a> {
             let transfer = Transfer {
                 prov: &prov,
                 roots: &roots,
+                maybe_replaced: &maybe_replaced,
                 callees,
                 opts,
             };
@@ -1115,6 +1127,7 @@ impl<'a> Analysis<'a> {
             use_spans,
             null_tests,
             realloc_links,
+            maybe_replaced,
             preds,
             live_after,
             init_state,
@@ -1131,6 +1144,7 @@ impl<'a> Analysis<'a> {
         let transfer = Transfer {
             prov: &self.prov,
             roots: &self.roots,
+            maybe_replaced: &self.maybe_replaced,
             callees: self.callees,
             opts,
         };
@@ -1698,6 +1712,7 @@ impl<'a> Analysis<'a> {
 struct Transfer<'a> {
     prov: &'a HashMap<String, Provenance>,
     roots: &'a BTreeMap<String, RootInfo>,
+    maybe_replaced: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
 }
@@ -1792,6 +1807,12 @@ impl Transfer<'_> {
                             continue;
                         }
                     };
+                    // `init(obj); free(obj->buf);`: the field still holds what this function
+                    // stored, or the callee replaced that and had to release it. The stored
+                    // pointer does not leak either way, and may or may not be freed here.
+                    if let Some(stored) = self.maybe_replaced.get(&arg.value) {
+                        self.escape(stored, false, state);
+                    }
                     let Some(p) = self.prov.get(&arg.value) else {
                         continue;
                     };
@@ -2553,9 +2574,26 @@ impl Address<'_> {
     }
 }
 
-/// For each field of an owned heap object, named by the object and the path to the field, the
-/// register last stored there.
-type FieldValues<'a> = BTreeMap<(&'a str, Vec<GepStep<'a>>), &'a str>;
+/// What a field of an owned heap object holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FieldValue<'a> {
+    /// The register last stored in the field by this function.
+    stored: &'a str,
+    /// A callee may have stored something else since.
+    clobbered: bool,
+}
+
+/// What each field of an owned heap object holds, by the object and the path to the field.
+type FieldValues<'a> = BTreeMap<(&'a str, Vec<GepStep<'a>>), FieldValue<'a>>;
+
+/// The loads of fields of owned heap objects, each with the register last stored in the field.
+#[derive(Default)]
+struct FieldLoads<'a> {
+    /// The load yields exactly that register.
+    exact: HashMap<&'a str, &'a str>,
+    /// A callee may have stored something else in the field since.
+    clobbered: HashMap<&'a str, &'a str>,
+}
 
 /// Opcodes without an `InstKind` of their own that write memory.
 const ATOMIC_WRITE_OPCODES: [&str; 2] = ["atomicrmw", "cmpxchg"];
@@ -2682,13 +2720,12 @@ impl<'a, 'c> HeapFields<'a, 'c> {
         None
     }
 
-    /// Every load of a field that yields exactly the register last stored there, with that
-    /// register.
+    /// Every load of a field this function stored a register in.
     ///
     /// The register cannot have been assigned anew since the store: a field is known at a load
     /// only when every path to the load stored that register, so the register's one definition
     /// dominates the load.
-    fn copies(&self, succs: &[Vec<usize>]) -> HashMap<&'a str, &'a str> {
+    fn loads(&self, succs: &[Vec<usize>]) -> FieldLoads<'a> {
         let blocks = &self.func.blocks;
         let mut in_values: Vec<Option<FieldValues<'a>>> = vec![None; blocks.len()];
         let mut worklist: VecDeque<usize> = VecDeque::new();
@@ -2696,7 +2733,7 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             in_values[0] = Some(FieldValues::new());
             worklist.push_back(0);
         }
-        // A join only ever removes fields, so this ends.
+        // A join only ever removes fields or marks them clobbered, so this ends.
         while let Some(bi) = worklist.pop_front() {
             let Some(mut values) = in_values[bi].clone() else {
                 continue;
@@ -2707,7 +2744,13 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             for &si in &succs[bi] {
                 let mut merged = values.clone();
                 if let Some(existing) = &in_values[si] {
-                    merged.retain(|field, val| existing.get(field) == Some(val));
+                    merged.retain(|field, val| match existing.get(field) {
+                        Some(other) if other.stored == val.stored => {
+                            val.clobbered |= other.clobbered;
+                            true
+                        }
+                        _ => false,
+                    });
                 }
                 if in_values[si].as_ref() != Some(&merged) {
                     in_values[si] = Some(merged);
@@ -2716,7 +2759,7 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             }
         }
 
-        let mut copies = HashMap::new();
+        let mut loads = FieldLoads::default();
         for (blk, values) in blocks.iter().zip(in_values) {
             let Some(mut values) = values else { continue };
             for inst in &blk.instructions {
@@ -2733,12 +2776,17 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                     }) = self.address(ptr)
                     && let Some(val) = values.get(&(root, path))
                 {
-                    copies.insert(res.as_str(), *val);
+                    let found = if val.clobbered {
+                        &mut loads.clobbered
+                    } else {
+                        &mut loads.exact
+                    };
+                    found.insert(res.as_str(), val.stored);
                 }
                 self.apply(inst, &mut values);
             }
         }
-        copies
+        loads
     }
 
     /// Advance `values` across `inst`.
@@ -2754,7 +2802,7 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                     return;
                 };
                 if !is_heap_root(self.roots, dest.root) {
-                    self.forget(Some(dest.root), values);
+                    values.retain(|(obj, _), _| !self.may_write(Some(dest.root), obj));
                     return;
                 }
                 values.retain(|(root, path), _| *root != dest.root || !dest.may_overlap(path));
@@ -2762,7 +2810,11 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                     && val.starts_with('%')
                     && let Some(path) = dest.path
                 {
-                    values.insert((dest.root, path), val);
+                    let value = FieldValue {
+                        stored: val,
+                        clobbered: false,
+                    };
+                    values.insert((dest.root, path), value);
                 }
             }
             InstKind::Call {
@@ -2774,8 +2826,13 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             } => {
                 let site = CallSite::new(callee, self.callees, *is_asm, attrs, self.opts);
                 for (arg, effect) in site.effects(args) {
-                    if effect.mutates() || *is_asm {
-                        self.forget(self.address(&arg.value).map(|a| a.root), values);
+                    let root = self.address(&arg.value).map(|a| a.root);
+                    match effect {
+                        ArgEffect::Free | ArgEffect::Move => {
+                            values.retain(|(obj, _), _| !self.may_write(root, obj));
+                        }
+                        ArgEffect::Read if !*is_asm => {}
+                        ArgEffect::Read | ArgEffect::Write => self.clobber(root, values),
                     }
                 }
 
@@ -2784,7 +2841,7 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                     || KNOWN_ALLOCATORS.contains(&callee.as_str())
                     || KNOWN_DEALLOCATORS.contains(&callee.as_str());
                 if !writes_only_args {
-                    self.forget(None, values);
+                    self.clobber(None, values);
                 }
             }
             InstKind::Other { opcode, .. } if ATOMIC_WRITE_OPCODES.contains(&opcode.as_str()) => {
@@ -2794,10 +2851,14 @@ impl<'a, 'c> HeapFields<'a, 'c> {
         }
     }
 
-    /// Drop the fields that a write through a pointer to `root`, or through a pointer that does
-    /// not resolve (`None`), can have changed.
-    fn forget(&self, root: Option<&str>, values: &mut FieldValues<'a>) {
-        values.retain(|(obj, _), _| !self.may_write(root, obj));
+    /// Mark the fields that a callee given a pointer to `root`, or one that does not resolve
+    /// (`None`), can have changed.
+    fn clobber(&self, root: Option<&str>, values: &mut FieldValues<'a>) {
+        for ((obj, _), value) in values.iter_mut() {
+            if self.may_write(root, obj) {
+                value.clobbered = true;
+            }
+        }
     }
 
     /// Whether memory written through a pointer to `root` (`None`: one that does not resolve)
