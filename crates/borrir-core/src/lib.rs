@@ -2076,6 +2076,125 @@ entry:
     }
 
     #[test]
+    fn phi_liveness_table() {
+        // A `phi` operand is used on the edge from its predecessor, not at the start of the
+        // `phi`'s block. A borrow that only feeds a loop-header `phi` from the back edge is not
+        // live before the loop.
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "loop cursor does not reach back before the loop",
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i64 %n, i64 %step) {
+entry:
+  %buf = call noalias ptr @malloc(i64 64)
+  %end = getelementptr inbounds i8, ptr %buf, i64 %n
+  store i8 0, ptr %end
+  br label %loop
+loop:
+  %p = phi ptr [ %buf, %entry ], [ %q, %loop ]
+  %q = getelementptr inbounds i8, ptr %p, i64 %step
+  %v = load i8, ptr %q
+  %more = icmp eq i8 %v, 0
+  br i1 %more, label %loop, label %done
+done:
+  call void @free(ptr %buf)
+  ret void
+}
+"#,
+                &[],
+            ),
+            (
+                "borrow fed to a phi stays live to the end of its predecessor",
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i64 %i, i64 %n, i64 %step) {
+entry:
+  %buf = call noalias ptr @malloc(i64 64)
+  %b = getelementptr inbounds i8, ptr %buf, i64 %i
+  %w = getelementptr inbounds i8, ptr %buf, i64 %n
+  store i8 0, ptr %w
+  br label %loop
+loop:
+  %p = phi ptr [ %b, %entry ], [ %q, %loop ]
+  %q = getelementptr inbounds i8, ptr %p, i64 %step
+  %v = load i8, ptr %q
+  %more = icmp eq i8 %v, 0
+  br i1 %more, label %loop, label %done
+done:
+  call void @free(ptr %buf)
+  ret void
+}
+"#,
+                &["E0003", "E0006"],
+            ),
+            (
+                "store inside the loop still conflicts with the live cursor",
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i64 %n, i64 %step) {
+entry:
+  %buf = call noalias ptr @malloc(i64 64)
+  br label %loop
+loop:
+  %p = phi ptr [ %buf, %entry ], [ %q, %loop ]
+  %q = getelementptr inbounds i8, ptr %p, i64 %step
+  %w = getelementptr inbounds i8, ptr %buf, i64 %n
+  store i8 0, ptr %w
+  %v = load i8, ptr %q
+  %more = icmp eq i8 %v, 0
+  br i1 %more, label %loop, label %done
+done:
+  call void @free(ptr %buf)
+  ret void
+}
+"#,
+                &["E0003", "E0006"],
+            ),
+            (
+                "phi operand from one arm is not live in the other arm",
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i8 @f(i1 %c, i64 %i, i64 %n) {
+entry:
+  %buf = call noalias ptr @malloc(i64 64)
+  %a = getelementptr inbounds i8, ptr %buf, i64 %i
+  br i1 %c, label %t, label %e
+t:
+  br label %j
+e:
+  %w = getelementptr inbounds i8, ptr %buf, i64 %n
+  store i8 0, ptr %w
+  br label %j
+j:
+  %p = phi ptr [ %a, %t ], [ %buf, %e ]
+  %v = load i8, ptr %p
+  call void @free(ptr %buf)
+  ret i8 %v
+}
+"#,
+                &[],
+            ),
+        ];
+        let mut failed = Vec::new();
+        for (description, ir, expected) in cases {
+            let got = codes(ir);
+            if got != *expected {
+                failed.push(format!("{description}: expected {expected:?}, got {got:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
+
+    #[test]
     fn slot_null_test_table() {
         // Tests that a NULL test of a pointer loaded from a single-assignment stack slot decides
         // the allocation stored in that slot, the way clang -O0 spells `if (!p)`. Each case
