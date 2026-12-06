@@ -3276,6 +3276,33 @@ entry:
                 expected: &["E0007"],
             },
             Case {
+                description: "the field is overwritten from the next byte of an array member",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @init(ptr nocapture)
+declare void @register(ptr)
+declare void @tick()
+declare ptr @lookup()
+
+define void @f(i1 %c, i64 %i) {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1, i64 0
+  %buf = call noalias ptr @malloc(i64 8)
+  store ptr %buf, ptr %fld
+  %o = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1, i64 1
+  store i64 0, ptr %o
+  %l.p = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1, i64 0
+  %l = load ptr, ptr %l.p
+  call void @free(ptr %l)
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
                 description: "a store at a variable index may overwrite the field",
                 ir: r#"
 declare noalias ptr @malloc(i64)

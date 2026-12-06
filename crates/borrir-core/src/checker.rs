@@ -2574,7 +2574,12 @@ impl Address<'_> {
             return true;
         };
         let (ty, indices) = own_last;
-        let steps_by_member = ty.starts_with('%') || ty.starts_with('{') || *ty == "ptr";
+        // A third index steps into the member, which may be an array of bytes.
+        let steps_by_member = match indices.len() {
+            1 => *ty == "ptr",
+            2 => ty.starts_with('%') || ty.starts_with('{'),
+            _ => false,
+        };
         let apart = own_outer == outer
             && *ty == last.0
             && steps_by_member
