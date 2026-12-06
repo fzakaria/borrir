@@ -2685,16 +2685,41 @@ fn join_state_maps(
 
 /// Standard backward liveness analysis over the function's CFG.
 /// Returns `live_after[block_idx][inst_idx]` = set of SSA registers live *strictly after* that instruction.
+///
+/// A `phi` operand is used on the edge from its predecessor: it is live at the end of that
+/// predecessor, not at the start of the `phi`'s block. Otherwise a loop cursor
+/// `%p = phi [%buf, %entry], [%q, %loop]` would make `%q` live throughout `%entry`.
 fn compute_liveness(func: &Function, succs: &[Vec<usize>]) -> Vec<Vec<HashSet<String>>> {
     let n = func.blocks.len();
     let mut live_in: Vec<HashSet<String>> = vec![HashSet::new(); n];
     let mut live_out: Vec<HashSet<String>> = vec![HashSet::new(); n];
 
-    // Precompute block-level use/def sets.
+    // Registers each block's `phi`s read on the edge from a given predecessor label.
+    let phi_uses_from = |si: usize, pred: &str| -> Vec<String> {
+        func.blocks[si]
+            .instructions
+            .iter()
+            .filter_map(|inst| match &inst.kind {
+                InstKind::Phi { incoming, .. } => Some(incoming),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(_, label)| label.trim_start_matches('%') == pred.trim_start_matches('%'))
+            .flat_map(|(val, _)| val.starts_with('%').then(|| val.clone()))
+            .collect()
+    };
+
+    // Precompute block-level use/def sets. `phi` operands are edge uses, handled below.
     let mut blk_use: Vec<HashSet<String>> = vec![HashSet::new(); n];
     let mut blk_def: Vec<HashSet<String>> = vec![HashSet::new(); n];
     for (bi, blk) in func.blocks.iter().enumerate() {
         for inst in &blk.instructions {
+            if matches!(inst.kind, InstKind::Phi { .. }) {
+                if let Some(res) = &inst.result {
+                    blk_def[bi].insert(res.clone());
+                }
+                continue;
+            }
             for u in inst.used_values() {
                 if !blk_def[bi].contains(u) {
                     blk_use[bi].insert(u.to_string());
@@ -2712,6 +2737,7 @@ fn compute_liveness(func: &Function, succs: &[Vec<usize>]) -> Vec<Vec<HashSet<St
             let mut out = HashSet::new();
             for &si in &succs[bi] {
                 out.extend(live_in[si].iter().cloned());
+                out.extend(phi_uses_from(si, &func.blocks[bi].label));
             }
             let mut inn = blk_use[bi].clone();
             for v in &out {
@@ -2741,6 +2767,9 @@ fn compute_liveness(func: &Function, succs: &[Vec<usize>]) -> Vec<Vec<HashSet<St
             let inst = &blk.instructions[ii];
             if let Some(res) = &inst.result {
                 cur.remove(res);
+            }
+            if matches!(inst.kind, InstKind::Phi { .. }) {
+                continue;
             }
             for u in inst.used_values() {
                 cur.insert(u.to_string());
