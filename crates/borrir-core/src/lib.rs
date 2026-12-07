@@ -2133,6 +2133,31 @@ done:
                 &["E0003", "E0006"],
             ),
             (
+                "a phi names an unnamed entry block by the block's number",
+                r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i64 %0, i64 %1, i64 %2) {
+  %4 = call noalias ptr @malloc(i64 64)
+  %5 = getelementptr inbounds i8, ptr %4, i64 %0
+  %6 = getelementptr inbounds i8, ptr %4, i64 %1
+  store i8 0, ptr %6
+  br label %7
+7:
+  %8 = phi ptr [ %5, %3 ], [ %9, %7 ]
+  %9 = getelementptr inbounds i8, ptr %8, i64 %2
+  %10 = load i8, ptr %9
+  %11 = icmp eq i8 %10, 0
+  br i1 %11, label %7, label %12
+12:
+  call void @free(ptr %4)
+  ret void
+}
+"#,
+                &["E0003", "E0006"],
+            ),
+            (
                 "store inside the loop still conflicts with the live cursor",
                 r#"
 declare noalias ptr @malloc(i64)

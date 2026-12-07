@@ -151,7 +151,7 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
 
                 if current_block.is_none() {
                     current_block = Some(BasicBlock {
-                        label: "entry".to_string(),
+                        label: IMPLICIT_ENTRY_LABEL.to_string(),
                         span: Span::from_line(bline, braw),
                         instructions: Vec::new(),
                     });
@@ -186,6 +186,7 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
             if let Some(blk) = current_block {
                 blocks.push(blk);
             }
+            name_implicit_entry_in_phis(&decl.params, &mut blocks);
 
             if !closed {
                 errors.push(ParseError {
@@ -751,6 +752,43 @@ fn parse_select(rhs: &str) -> InstKind {
         false_val,
         is_ptr,
     }
+}
+
+/// Label a block gets when the IR gives the block none. Only an entry block can go without.
+const IMPLICIT_ENTRY_LABEL: &str = "entry";
+
+/// Make every `phi` name an unlabelled entry block by the label `blocks` stores for that block.
+///
+/// LLVM numbers an unlabelled entry block after the unnamed parameters (`%1` after `%0`), and a
+/// `phi` names the block by that number. Clang leaves every entry block unlabelled, so without
+/// this no `phi` operand that comes from an entry block is matched to its edge.
+fn name_implicit_entry_in_phis(params: &[Param], blocks: &mut [BasicBlock]) {
+    let unnamed_params = params.iter().filter(|p| is_unnamed_local(&p.name)).count();
+    let number = unnamed_params.to_string();
+
+    // A block that carries the number as its label shows that the entry block was labelled, or
+    // that the function numbers its values another way.
+    let entry_is_implicit = blocks
+        .first()
+        .is_some_and(|b| b.label == IMPLICIT_ENTRY_LABEL);
+    if !entry_is_implicit || blocks.iter().any(|b| b.label == number) {
+        return;
+    }
+
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+        let InstKind::Phi { incoming, .. } = &mut inst.kind else {
+            continue;
+        };
+        for (_, label) in incoming.iter_mut().filter(|(_, label)| *label == number) {
+            *label = IMPLICIT_ENTRY_LABEL.to_string();
+        }
+    }
+}
+
+/// Whether `name` is a local that LLVM numbered because the IR gave no name (`%0`, `%12`).
+fn is_unnamed_local(name: &str) -> bool {
+    name.strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_phi(rhs: &str) -> InstKind {
