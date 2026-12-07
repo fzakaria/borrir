@@ -1087,6 +1087,7 @@ impl<'a> Analysis<'a> {
                         &func.blocks[si],
                         &prov,
                         &derived_from,
+                        in_states[si].as_ref(),
                         &mut edge_state,
                     );
                     let merged = match &in_states[si] {
@@ -2658,6 +2659,17 @@ fn phi_key(phi: &str, root: &str) -> String {
     format!("{phi} holding {root}")
 }
 
+/// Whether `st` says that the root was freed or moved, on every path or on some.
+fn is_consumed(st: &OwnState) -> bool {
+    matches!(
+        st,
+        OwnState::Freed { .. }
+            | OwnState::MaybeFreed { .. }
+            | OwnState::Moved { .. }
+            | OwnState::MaybeMoved { .. }
+    )
+}
+
 /// The state of `root` as an access through `ptr` sees it: when `ptr` is a `phi`, or is derived
 /// from one, only the paths that put `root` in that `phi` count.
 fn state_through<'s>(
@@ -2666,17 +2678,8 @@ fn state_through<'s>(
     derived_from: &HashMap<&str, &str>,
     state: &'s BTreeMap<String, OwnState>,
 ) -> Option<&'s OwnState> {
-    let consumed = |st: &OwnState| {
-        matches!(
-            st,
-            OwnState::Freed { .. }
-                | OwnState::MaybeFreed { .. }
-                | OwnState::Moved { .. }
-                | OwnState::MaybeMoved { .. }
-        )
-    };
     let own = state.get(root)?;
-    if !consumed(own) {
+    if !is_consumed(own) {
         return Some(own);
     }
 
@@ -2687,7 +2690,7 @@ fn state_through<'s>(
     let mut cur = ptr;
     for _ in 0..=derived_from.len() {
         if let Some(through_phi) = state.get(&phi_key(cur, root)) {
-            return Some(if consumed(through_phi) {
+            return Some(if is_consumed(through_phi) {
                 own
             } else {
                 through_phi
@@ -2704,11 +2707,22 @@ fn state_through<'s>(
 /// Record in `state`, carried along the edge from the block `pred` to `blk`, what that edge puts
 /// in each pointer `phi` of `blk`. A root the edge does not put in the `phi` gets no entry, so
 /// that joining the edges leaves this one out for that root.
+///
+/// An entry for a `phi` and a root exists only from the first edge that needs one: an edge on
+/// which the root is freed or moved, and the `phi` does not hold the root or holds the root as
+/// not freed and not moved. Without such an edge the entry would say the same as the root's own
+/// state, and `state_through` reads the root's own state when there is no entry. A large
+/// function merges many pointers and frees few of them where they merge, so most pairs of a
+/// `phi` and a root never get an entry, and the state stays close to one entry per root.
+///
+/// `joined` is the state at the start of `blk` joined from the edges seen so far, `None` when
+/// this edge is the first.
 fn enter_phis(
     pred: &str,
     blk: &BasicBlock,
     prov: &HashMap<String, Provenance>,
     derived_from: &HashMap<&str, &str>,
+    joined: Option<&BTreeMap<String, OwnState>>,
     state: &mut BTreeMap<String, OwnState>,
 ) {
     // Phis take their values at the same time, so all of them are read before any is written.
@@ -2727,10 +2741,43 @@ fn enter_phis(
         };
         let val = incoming.iter().find(|(_, l)| l == pred).map(|(v, _)| v);
         for root in &merged.roots {
-            let entry = val
-                .filter(|v| prov.get(*v).is_some_and(|p| p.roots.contains(root)))
-                .and_then(|v| state_through(v, root, derived_from, state).cloned());
-            entries.push((phi_key(res, root), entry));
+            let key = phi_key(res, root);
+
+            // What this edge puts in the `phi` for `root`: nothing when the operand cannot be
+            // `root`. A `phi` without an operand for `pred` is malformed IR and may hold any of
+            // its roots, so such a `phi` gets the root's own state.
+            let through = match val {
+                Some(v) => prov
+                    .get(v)
+                    .filter(|p| p.roots.contains(root))
+                    .and_then(|_| state_through(v, root, derived_from, state).cloned()),
+                None => state.get(root).cloned(),
+            };
+
+            // An earlier edge needed the entry, so every edge now says what it puts in.
+            if joined.is_some_and(|j| j.contains_key(&key)) {
+                entries.push((key, through));
+                continue;
+            }
+
+            // The root's own state says the same as the entry would: no entry. An entry that
+            // `state` carries from an earlier pass over `blk` is dropped.
+            let root_consumed = state.get(root).is_some_and(is_consumed);
+            let phi_consumed = through.as_ref().is_some_and(is_consumed);
+            if !root_consumed || phi_consumed {
+                entries.push((key, None));
+                continue;
+            }
+
+            // This edge is the first that needs the entry. On the edges seen so far the root's
+            // own state stood in for the entry, so the entry starts from that state. `Null` adds
+            // nothing to a join, which is what an edge that puts nothing in the `phi` adds.
+            let so_far = joined
+                .and_then(|j| j.get(root))
+                .cloned()
+                .unwrap_or(OwnState::Null);
+            let on_edge = through.unwrap_or(OwnState::Null);
+            entries.push((key, Some(OwnState::join(&so_far, &on_edge))));
         }
     }
     for (key, entry) in entries {

@@ -2349,6 +2349,81 @@ out:
                 expected: &[],
             },
             Case {
+                description: "the path that replaces the pointer reaches the merge first",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %wait
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+wait:
+  br label %keep
+keep:
+  br label %m
+m:
+  %p = phi ptr [ %b, %grow ], [ %a, %keep ]
+  store i8 1, ptr %p
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "clang numbers the entry block that feeds the loop",
+                ir: r#"
+declare void @free(ptr)
+
+define void @f(ptr %0) {
+  br label %2
+2:
+  %3 = phi ptr [ %0, %1 ], [ %6, %5 ]
+  %4 = icmp eq ptr %3, null
+  br i1 %4, label %7, label %5
+5:
+  %6 = load ptr, ptr %3
+  call void @free(ptr %3)
+  br label %2
+7:
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "the path that reaches the merge later freed the pointer as well",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %wait
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+wait:
+  call void @free(ptr %a)
+  br label %keep
+keep:
+  br label %m
+m:
+  %p = phi ptr [ %b, %grow ], [ %a, %keep ]
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
                 description: "one path frees the pointer and does not replace it",
                 ir: r#"
 declare noalias ptr @malloc(i64)
