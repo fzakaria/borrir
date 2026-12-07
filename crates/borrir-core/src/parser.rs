@@ -689,10 +689,54 @@ fn parse_store(rhs: &str) -> InstKind {
         .and_then(|p| extract_operand_value(p))
         .unwrap_or_default();
     InstKind::Store {
+        val_ty: store_value_ty(first),
         val,
         val_is_ptr,
         ptr,
     }
+}
+
+/// Brackets that open a vector, an array or a literal struct type, each with the bracket that
+/// closes it.
+const TYPE_BRACKETS: [(char, char); 3] = [('<', '>'), ('[', ']'), ('{', '}')];
+
+/// The type of the value a `store` writes: the first operand without the opcode, its flags and
+/// the value.
+fn store_value_ty(first: &str) -> String {
+    const FLAGS: [&str; 3] = ["store", "atomic", "volatile"];
+    let rest = skip_leading_words(first, &FLAGS);
+
+    // A bracketed type runs to the bracket that closes it; any other type is one word.
+    let is_open = |c: char| TYPE_BRACKETS.iter().any(|(open, _)| *open == c);
+    let is_close = |c: char| TYPE_BRACKETS.iter().any(|(_, close)| *close == c);
+    if !rest.starts_with(is_open) {
+        return rest.split_whitespace().next().unwrap_or("").to_string();
+    }
+    let mut depth = 0usize;
+    for (at, c) in rest.char_indices() {
+        if is_open(c) {
+            depth += 1;
+        }
+        if is_close(c) {
+            depth = depth.saturating_sub(1);
+        }
+        if depth == 0 {
+            return rest[..at + c.len_utf8()].to_string();
+        }
+    }
+    rest.to_string()
+}
+
+/// `text` without the words of `words` that `text` starts with.
+fn skip_leading_words<'t>(text: &'t str, words: &[&str]) -> &'t str {
+    let mut rest = text.trim();
+    while let Some((word, tail)) = rest.split_once(' ') {
+        if !words.contains(&word) {
+            break;
+        }
+        rest = tail.trim_start();
+    }
+    rest
 }
 
 fn parse_gep(rhs: &str) -> InstKind {
@@ -717,14 +761,7 @@ fn parse_gep(rhs: &str) -> InstKind {
 /// The type in the first operand of a `getelementptr`, without the opcode and its flags.
 fn gep_source_ty(first: &str) -> String {
     const FLAGS: [&str; 4] = ["getelementptr", "inbounds", "nuw", "nusw"];
-    let mut rest = first.trim();
-    while let Some((word, tail)) = rest.split_once(' ') {
-        if !FLAGS.contains(&word) {
-            break;
-        }
-        rest = tail.trim_start();
-    }
-    rest.to_string()
+    skip_leading_words(first, &FLAGS).to_string()
 }
 
 fn parse_cast(rhs: &str) -> InstKind {

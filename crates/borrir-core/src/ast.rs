@@ -110,6 +110,8 @@ pub enum InstKind {
         loads_ptr: bool,
     },
     Store {
+        /// Type of the stored value (`ptr`, `i32`, `<2 x ptr>`).
+        val_ty: String,
         val: String,
         val_is_ptr: bool,
         ptr: String,
