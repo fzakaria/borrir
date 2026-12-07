@@ -3463,6 +3463,29 @@ out:
 "#,
                 expected: &["E0007"],
             },
+            Case {
+                description: "a vector store runs on into the next member",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %buf = call noalias ptr @malloc(i64 8)
+  %prev = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 2
+  store ptr %buf, ptr %fld
+  store <2 x ptr> zeroinitializer, ptr %prev
+  %l = load ptr, ptr %fld
+  call void @free(ptr %l)
+  call void @free(ptr %buf)
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &[],
+            },
         ]);
     }
 
@@ -3693,6 +3716,68 @@ m:
 "#,
                 expected: &[],
             },
+            Case {
+                description: "an intrinsic overwrites the field and releases nothing",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+define void @f() {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %buf = call noalias ptr @malloc(i64 8)
+  store ptr %buf, ptr %fld
+  call void @llvm.memset.p0.i64(ptr %obj, i8 0, i64 64, i1 false)
+  %l.p = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %l = load ptr, ptr %l.p
+  call void @free(ptr %l)
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
         ]);
+    }
+
+    #[test]
+    fn heap_field_is_not_exact_after_an_assumed_read() {
+        // Tests that `assume_external_reads` does not keep a heap field exact across a call that
+        // is given the field's address: such a callee can store a new pointer there. The function
+        // frees the field, has `posix_memalign` refill the field, and uses the new pointer. The
+        // test checks the function with the option on and expects no diagnostics.
+        let ir = r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @posix_memalign(ptr nocapture, i64, i64)
+
+define void @f() {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %buf = call noalias ptr @malloc(i64 8)
+  store ptr %buf, ptr %fld
+  %old = load ptr, ptr %fld
+  call void @free(ptr %old)
+  %r = call i32 @posix_memalign(ptr %fld, i64 64, i64 8)
+  %new = load ptr, ptr %fld
+  store i8 1, ptr %new
+  call void @free(ptr %new)
+  call void @free(ptr %obj)
+  ret void
+}
+"#;
+        let opts = CheckOptions {
+            assume_external_reads: true,
+            ..Default::default()
+        };
+        let got: Vec<&str> = check_ir("test.ll", ir, &opts)
+            .diagnostics
+            .iter()
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(got, Vec::<&str>::new());
     }
 }

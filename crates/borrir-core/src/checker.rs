@@ -855,10 +855,26 @@ impl<'a> Analysis<'a> {
         // A pointer loaded from a field of an owned heap object is an exact copy of the register
         // last stored there, while nothing can have written the field since. Such a load can
         // name the object of another field, so this grows until a pass finds no more loads.
+        //
+        // `assume_external_reads` is a guess that quiets aliasing reports, and an external callee
+        // given the address of a field often stores there (`posix_memalign(&obj->buf, ...)`). A
+        // field holds what was stored only while no callee can have written the field, so the
+        // calls are read here without that guess.
+        let declared_opts = CheckOptions {
+            assume_external_reads: false,
+            ..opts.clone()
+        };
         let clobbered_loads = loop {
             let known = slot_copies.len();
-            let found = HeapFields::new(func, &roots, callees, opts, &slot_copies, &followed_slots)
-                .loads(&succs);
+            let found = HeapFields::new(
+                func,
+                &roots,
+                callees,
+                &declared_opts,
+                &slot_copies,
+                &followed_slots,
+            )
+            .loads(&succs);
             slot_copies.extend(found.exact);
             if slot_copies.len() == known {
                 break found.clobbered;
@@ -1221,6 +1237,7 @@ impl<'a> Analysis<'a> {
                         val,
                         val_is_ptr,
                         ptr,
+                        ..
                     } => {
                         // Storing a pointer reads it: catch use-after-move/-free of the value itself.
                         if *val_is_ptr {
@@ -1753,6 +1770,7 @@ impl Transfer<'_> {
                 val,
                 val_is_ptr: true,
                 ptr,
+                ..
             } => {
                 // Stored into memory that outlives this frame: a parameter's or a
                 // global's memory, or a pointer loaded from memory (no known
@@ -2348,6 +2366,7 @@ fn pointer_stores(func: &Function) -> impl Iterator<Item = (&str, &str)> {
                 val,
                 val_is_ptr: true,
                 ptr,
+                ..
             } => Some((val.as_str(), ptr.as_str())),
             _ => None,
         })
@@ -2610,6 +2629,27 @@ struct FieldLoads<'a> {
     clobbered: HashMap<&'a str, &'a str>,
 }
 
+/// Widest integer type, in bits, that takes no more room than a pointer.
+const POINTER_BITS: u32 = 64;
+
+/// IR types, other than the integer types, that take no more room than a pointer.
+const POINTER_SIZED_TYPES: [&str; 5] = ["ptr", "half", "bfloat", "float", "double"];
+
+/// Last character of a pointer type in IR older than opaque pointers (`i8*`).
+const TYPED_POINTER_SUFFIX: char = '*';
+
+/// Whether a value of the IR type `ty` takes no more room than a pointer, so that a store of
+/// such a value to a struct member or to an element of a pointer array stays inside that member
+/// or element.
+fn fits_in_pointer(ty: &str) -> bool {
+    if POINTER_SIZED_TYPES.contains(&ty) || ty.ends_with(TYPED_POINTER_SUFFIX) {
+        return true;
+    }
+    ty.strip_prefix('i')
+        .and_then(|bits| bits.parse::<u32>().ok())
+        .is_some_and(|bits| bits <= POINTER_BITS)
+}
+
 /// Opcodes without an `InstKind` of their own that write memory.
 const ATOMIC_WRITE_OPCODES: [&str; 2] = ["atomicrmw", "cmpxchg"];
 
@@ -2808,14 +2848,21 @@ impl<'a, 'c> HeapFields<'a, 'c> {
     fn apply(&self, inst: &'a Instruction, values: &mut FieldValues<'a>) {
         match &inst.kind {
             InstKind::Store {
+                val_ty,
                 val,
                 val_is_ptr,
                 ptr,
             } => {
-                let Some(dest) = self.address(ptr) else {
+                let Some(mut dest) = self.address(ptr) else {
                     values.clear();
                     return;
                 };
+
+                // A vector, an aggregate or a wide integer can run on into the members after
+                // the one the address names, so such a store may touch every field of the root.
+                if !fits_in_pointer(val_ty) {
+                    dest.path = None;
+                }
                 if !is_heap_root(self.roots, dest.root) {
                     values.retain(|(obj, _), _| !self.may_write(Some(dest.root), obj));
                     return;
@@ -2847,6 +2894,11 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                             values.retain(|(obj, _), _| !self.may_write(root, obj));
                         }
                         ArgEffect::Read if !*is_asm => {}
+                        // `llvm.memset` and `llvm.memcpy` overwrite a field and release
+                        // nothing, so the field holds no pointer this function knows of.
+                        ArgEffect::Write if callee.starts_with(LLVM_INTRINSIC_PREFIX) => {
+                            values.retain(|(obj, _), _| !self.may_write(root, obj));
+                        }
                         ArgEffect::Read | ArgEffect::Write => self.clobber(root, values),
                     }
                 }
